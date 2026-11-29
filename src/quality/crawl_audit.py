@@ -225,7 +225,10 @@ def audit_crawl(
     }
 
     failures = []
-    if expected_documents is not None:
+    # Gác số lượng CHỈ áp khi KHÔNG cho phép thiếu upstream. Trang vbpl.vn trả số doc/trang
+    # không đều (có dải trang thưa) → ép 85% của ước lượng-đều-100/trang sẽ giết oan cả crawl ở
+    # một shard thưa dù doc thu được đều hợp lệ. Với --allow-upstream-missing: nhận shard thưa.
+    if expected_documents is not None and not allow_upstream_missing:
         min_acceptable = int(expected_documents * min_completion_ratio)
         if len(unique_ids) < min_acceptable:
             failures.append(

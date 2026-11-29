@@ -185,25 +185,33 @@ def main() -> int:
 
     shards = build_shards(args.total_documents, args.page_size, args.pages_per_shard)
     completed = []
+    failed_shards = []
 
     for index, shard in enumerate(shards, 1):
         artifact = artifact_path(output_dir, shard)
-        if artifact.exists():
-            existing = audit_crawl(artifact, shard.expected_documents, args.allow_upstream_missing, args.defer_ocr)
-            if not existing["passed"]:
-                raise RuntimeError(f"Tệp Shard {artifact.name} không đạt chuẩn Quality Gate.")
-            logger.info("[BỎ QUA VÌ ĐÃ CÀO] %d/%d: %s", index, len(shards), artifact.name)
-            result = existing
-        else:
-            logger.info("[TIẾN HÀNH CÀO] %d/%d: Trang %s - %s", index, len(shards), shard.start_page, shard.end_page)
-            result = run_shard(
-                ROOT_DIR,
-                output_dir,
-                shard,
-                env,
-                allow_upstream_missing=args.allow_upstream_missing,
-                allow_ocr_pending=args.defer_ocr,
-            )
+        try:
+            if artifact.exists():
+                existing = audit_crawl(artifact, shard.expected_documents, args.allow_upstream_missing, args.defer_ocr)
+                if not existing["passed"]:
+                    raise RuntimeError(f"Tệp Shard {artifact.name} không đạt chuẩn Quality Gate: {existing['failures']}")
+                logger.info("[BỎ QUA VÌ ĐÃ CÀO] %d/%d: %s", index, len(shards), artifact.name)
+                result = existing
+            else:
+                logger.info("[TIẾN HÀNH CÀO] %d/%d: Trang %s - %s", index, len(shards), shard.start_page, shard.end_page)
+                result = run_shard(
+                    ROOT_DIR,
+                    output_dir,
+                    shard,
+                    env,
+                    allow_upstream_missing=args.allow_upstream_missing,
+                    allow_ocr_pending=args.defer_ocr,
+                )
+        except Exception as shard_err:
+            # BỀN: một shard lỗi KHÔNG giết cả crawl 17h — log, ghi lại để retry, cào tiếp shard sau.
+            logger.error("[SHARD LỖI — BỎ QUA, CÀO TIẾP] %d/%d trang %s-%s: %s",
+                         index, len(shards), shard.start_page, shard.end_page, str(shard_err)[:200])
+            failed_shards.append({"index": index, "start": shard.start_page, "end": shard.end_page, "error": str(shard_err)[:200]})
+            continue
 
         completed.append({**asdict(shard), "artifact": str(artifact), "audit": result})
         write_json_atomic(
@@ -217,7 +225,12 @@ def main() -> int:
             },
         )
 
-    logger.info("✓ HOÀN THÀNH CÀO PHÂN ĐOẠN VĂN BẢN PHÁP LUẬT.")
+    if failed_shards:
+        logger.warning("⚠ %d shard lỗi bị bỏ qua (cào lại riêng nếu cần): %s",
+                       len(failed_shards), [f"{s['start']}-{s['end']}" for s in failed_shards])
+        write_json_atomic(output_dir / "failed_shards.json", {"failed": failed_shards})
+    logger.info("✓ HOÀN THÀNH CÀO PHÂN ĐOẠN (%d/%d shard, %d lỗi).",
+                len(completed), len(shards), len(failed_shards))
     return 0
 
 
