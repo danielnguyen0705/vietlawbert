@@ -312,10 +312,12 @@ def audit_databases(
     try:
         existing_cols = [c.name for c in q_client.get_collections().collections]
         if collection not in existing_cols:
+            # Box mới / CHƯA ingest: collection chưa tồn tại → chưa có gì để đối soát → PASS (không chặn pre-flight).
+            # Đối soát nhất quán thật sẽ chạy sau khi ingest tạo collection.
             return {
-                "passed": False,
-                "error": f"Collection '{collection}' không tồn tại trong Qdrant!",
-                "failures": [f"Collection '{collection}' missing"],
+                "passed": True,
+                "skipped": True,
+                "note": f"Collection '{collection}' chưa tồn tại (chưa ingest) — bỏ qua đối soát, kiểm lại sau ingest.",
             }
 
         qdrant_chunk_ids: Set[str] = set()

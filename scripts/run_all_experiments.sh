@@ -38,6 +38,10 @@ export OPENBLAS_NUM_THREADS=8
 export VECLIB_MAXIMUM_THREADS=8
 export NUMEXPR_NUM_THREADS=8
 
+# Tắt telemetry deepeval — plugin pytest của nó init sentry_sdk với option đã bị gỡ → crash pytest (gate).
+export DEEPEVAL_TELEMETRY_OPT_OUT=YES
+export ERROR_REPORTING=0
+
 # 1. Cấu hình biến môi trường và thư viện
 export DATA_STORAGE_ROOT="${DATA_STORAGE_ROOT:-${HOME}/vietlawbert/data}"
 export PYTHONPATH="${PWD}/src:${PWD}:${PYTHONPATH}"
