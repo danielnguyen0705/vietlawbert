@@ -82,7 +82,7 @@ def collect_neo4j_ids() -> Tuple[Set[str], Set[str]]:
 
 def collect_qdrant_chunk_ids() -> Set[str]:
     """Thu thập toàn bộ chunk_id từ Qdrant collection bằng phân trang scroll."""
-    client = QdrantClient(host=config.QDRANT_HOST, port=config.QDRANT_PORT, timeout=15.0, check_compatibility=False)
+    client = QdrantClient(host=config.QDRANT_HOST, port=config.QDRANT_PORT, timeout=15.0)
     collection = config.QDRANT_COLLECTION_NAME
     chunk_ids = set()
 

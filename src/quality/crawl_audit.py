@@ -307,7 +307,7 @@ def audit_databases(
     qdrant_port = getattr(config, "QDRANT_PORT", 6333)
 
     logger.info("Đang kết nối Qdrant [%s:%d] để đối soát collection [%s]...", qdrant_host, qdrant_port, collection)
-    q_client = QdrantClient(host=qdrant_host, port=qdrant_port, timeout=15.0, check_compatibility=False)
+    q_client = QdrantClient(host=qdrant_host, port=qdrant_port, timeout=15.0)
 
     try:
         existing_cols = [c.name for c in q_client.get_collections().collections]

@@ -76,8 +76,7 @@ def inspect_neo4j() -> Dict[str, Any]:
 def inspect_qdrant() -> Dict[str, Any]:
     try:
         from qdrant_client import QdrantClient
-        # check_compatibility=False ngăn chặn cảnh báo lệch version giữa client 1.19 và server 1.9
-        client = QdrantClient(host=config.QDRANT_HOST, port=config.QDRANT_PORT, timeout=5.0, check_compatibility=False)
+        client = QdrantClient(host=config.QDRANT_HOST, port=config.QDRANT_PORT, timeout=5.0)
         collections = client.get_collections().collections
         col_names = [c.name for c in collections]
         points_count = 0

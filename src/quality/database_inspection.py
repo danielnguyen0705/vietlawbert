@@ -105,7 +105,7 @@ def inspect_qdrant() -> Dict[str, Any]:
 
     client = None
     try:
-        client = QdrantClient(host=host, port=port, timeout=5.0, check_compatibility=False)
+        client = QdrantClient(host=host, port=port, timeout=5.0)
         collections = [c.name for c in client.get_collections().collections]
         if collection in collections:
             info = client.get_collection(collection_name=collection)
