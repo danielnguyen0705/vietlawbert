@@ -41,7 +41,7 @@ from configs.paths import ARTIFACTS_DIR, MODELS_DIR, ROOT_DIR, BENCHMARK_DIR, BE
 TRIPLET_FILE = ARTIFACTS_DIR / "triplets" / "hin_triplets.parquet"
 OUTPUT_MODEL_DIR = Path(os.getenv("OUTPUT_MODEL_DIR", str(MODELS_DIR / "vietlawbert_mrl_final")))
 RESULTS_DIR = BENCHMARK_RESULTS_DIR
-BENCH_DIR = ARTIFACTS_DIR / "benchmark"
+BENCH_DIR = BENCHMARK_DIR
 
 
 def run_phase_mine_triplets(limit: int = 50000, beta: float = 0.5):
@@ -159,7 +159,7 @@ def run_phase_package_artifacts():
     items_to_pack = [
         (RESULTS_DIR, "outputs/benchmark/results"),
         (OUTPUT_MODEL_DIR, "outputs/models/vietlawbert_mrl_final"),
-        (BENCH_DIR, "outputs/artifacts/benchmark"),
+        (BENCH_DIR, "outputs/benchmark"),
     ]
 
     with tarfile.open(archive_path, "w:gz") as tar:

@@ -50,11 +50,17 @@ export PYTHONPATH="${PWD}/src:${PWD}:${PYTHONPATH}"
 export LD_LIBRARY_PATH=$(python3 -c "import nvidia.cudnn, nvidia.nccl, os; print(os.path.dirname(nvidia.cudnn.__file__) + '/lib:' + os.path.dirname(nvidia.nccl.__file__) + '/lib')" 2>/dev/null):$LD_LIBRARY_PATH
 
 PARQUET_FILE="outputs/artifacts/triplets/hin_triplets.parquet"
-BENCHMARK_DIR="outputs/artifacts/benchmark"
+BENCHMARK_DIR="outputs/benchmark"
 RESULTS_DIR="outputs/benchmark/results"
 CHECKPOINTS_DIR="outputs/checkpoints"
 LOG_DIR="outputs/logs/experiments"
 FINAL_MODEL_DIR="outputs/models/vietlawbert_mrl_final"
+
+# Nạp EVAL_API_KEY từ .env nếu shell chưa export (để BƯỚC 0.3 sinh multi-hop chạy tự động)
+if [ -z "${EVAL_API_KEY:-}" ] && [ -f ".env" ]; then
+    EVAL_API_KEY="$(grep -E '^EVAL_API_KEY=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ')"
+    export EVAL_API_KEY
+fi
 
 mkdir -p "$RESULTS_DIR" "$CHECKPOINTS_DIR" "$LOG_DIR" "outputs/models" "${DATA_STORAGE_ROOT}/logs" "outputs/artifacts/triplets" "$BENCHMARK_DIR"
 

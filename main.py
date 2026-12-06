@@ -243,7 +243,7 @@ def cmd_train(
 
 
 def cmd_benchmark(checkpoint_path: str | None = None, device: str = config.EMBED_DEVICE) -> bool:
-    bench_dir = ARTIFACTS_DIR / "benchmark"
+    bench_dir = BENCHMARK_DIR
     bench_file = bench_dir / "vietlawbench_vlqa.jsonl"
 
     if not bench_file.exists():

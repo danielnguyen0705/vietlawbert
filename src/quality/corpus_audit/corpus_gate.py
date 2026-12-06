@@ -680,7 +680,7 @@ if __name__ == "__main__":
     try:
         import subprocess
         head = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=_ROOT, text=True
+            ["git", "rev-parse", "--short", "HEAD"], cwd=_ROOT, text=True, stderr=subprocess.DEVNULL
         ).strip()
     except Exception:
         pass
