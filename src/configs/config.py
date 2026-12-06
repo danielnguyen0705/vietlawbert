@@ -44,6 +44,17 @@ def _resolve_embed_device() -> str:
     return target_device
 
 
+def _resolve_model_name(env_key: str, default: str = "BAAI/bge-m3") -> str:
+    """Nếu .env trỏ checkpoint local không tồn tại trên máy (vd cloud box), fallback về HF Hub id."""
+    val = os.getenv(env_key, default).strip() or default
+    if val.startswith((".", "/", "~")) or "checkpoints" in val:
+        p = Path(val).expanduser()
+        if not p.exists() and not (ROOT_DIR / val.lstrip("./")).exists():
+            logger.warning("%s='%s' không tồn tại cục bộ -> fallback '%s'.", env_key, val, default)
+            return default
+    return val
+
+
 class Config:
     STORAGE_ROOT: Path = DATA_STORAGE_ROOT
 
@@ -81,8 +92,8 @@ class Config:
     # ==============================================================================
     # 2. MÔ HÌNH BIỂU DIỄN & HUẤN LUYỆN (VIETLAWBERT-MRL CORE)
     # ==============================================================================
-    BASE_MODEL_NAME: str = os.getenv("BASE_MODEL_NAME", "BAAI/bge-m3")
-    EMBEDDING_MODEL_NAME: str = os.getenv("EMBEDDING_MODEL_NAME", "BAAI/bge-m3")
+    BASE_MODEL_NAME: str = _resolve_model_name("BASE_MODEL_NAME", "BAAI/bge-m3")
+    EMBEDDING_MODEL_NAME: str = _resolve_model_name("EMBEDDING_MODEL_NAME", "BAAI/bge-m3")
     EMBEDDING_DIM: int = int(os.getenv("EMBEDDING_DIM", 1024))
     MATRYOSHKA_DIMS: Tuple[int, ...] = (64, 128, 256, 512, 768, 1024)
     TEMPERATURE: float = float(os.getenv("TEMPERATURE", 0.05))

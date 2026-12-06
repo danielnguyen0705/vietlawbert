@@ -447,18 +447,19 @@ def main():
         cmd_ask(args.ask, top_k=args.top_k)
         return
 
+    ok = True
     if args.phase == "check":
-        cmd_check_infrastructure()
+        ok = cmd_check_infrastructure()
     elif args.phase == "crawl":
-        cmd_crawl(total_docs=args.total_docs)
+        ok = cmd_crawl(total_docs=args.total_docs)
     elif args.phase == "ingest":
-        cmd_ingest(batch_size=args.batch_size, device=args.device)
+        ok = cmd_ingest(batch_size=args.batch_size, device=args.device)
     elif args.phase == "graph":
-        cmd_graph()
+        ok = cmd_graph()
     elif args.phase == "build-data":
-        cmd_build_data(total_docs=args.total_docs, batch_size=args.batch_size, device=args.device)
+        ok = cmd_build_data(total_docs=args.total_docs, batch_size=args.batch_size, device=args.device)
     elif args.phase == "train":
-        cmd_train(
+        ok = cmd_train(
             epochs=args.epochs,
             batch_size=args.batch_size,
             device=args.device,
@@ -467,11 +468,11 @@ def main():
             freeze_layers=args.freeze_layers,
         )
     elif args.phase == "benchmark":
-        cmd_benchmark(checkpoint_path=args.checkpoint_path, device=args.device)
+        ok = cmd_benchmark(checkpoint_path=args.checkpoint_path, device=args.device)
     elif args.phase == "post-ingest":
-        cmd_post_ingest_all(device=args.device, epochs=args.epochs)
+        ok = cmd_post_ingest_all(device=args.device, epochs=args.epochs)
     elif args.phase == "all":
-        cmd_run_all(
+        ok = cmd_run_all(
             batch_size=args.batch_size,
             device=args.device,
             epochs=args.epochs,
@@ -479,6 +480,10 @@ def main():
         )
     else:
         interactive_menu()
+        return
+
+    if not ok:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
