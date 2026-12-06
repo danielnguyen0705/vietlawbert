@@ -9,7 +9,7 @@ FULL=0
 [ "${1:-}" = "--full" ] && FULL=1
 
 mkdir -p "$VLQA_DIR"
-command -v gdown >/dev/null 2>&1 || pip install -U gdown
+command -v gdown >/dev/null 2>&1 || pip install --break-system-packages -U gdown
 
 dl() {  # $1=file-id  $2=tên file
     local out="$VLQA_DIR/$2"
