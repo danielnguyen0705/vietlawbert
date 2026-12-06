@@ -15,7 +15,7 @@ dl() {  # $1=file-id  $2=tên file
     local out="$VLQA_DIR/$2"
     if [ -s "$out" ]; then echo "✓ đã có: $out"; return 0; fi
     echo ">>> tải $2 ..."
-    python3 -m gdown --fuzzy "$1" -O "$out"
+    python3 -m gdown "$1" -O "$out"
     [ -s "$out" ] || { echo "✗ $2 tải về rỗng — kiểm quyền chia sẻ Drive ('Anyone with the link')."; return 1; }
 }
 
