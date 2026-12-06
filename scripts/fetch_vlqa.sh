@@ -9,13 +9,13 @@ FULL=0
 [ "${1:-}" = "--full" ] && FULL=1
 
 mkdir -p "$VLQA_DIR"
-command -v gdown >/dev/null 2>&1 || pip install --break-system-packages -U gdown
+python3 -c "import gdown" 2>/dev/null || pip install --break-system-packages -U gdown
 
 dl() {  # $1=file-id  $2=tên file
     local out="$VLQA_DIR/$2"
     if [ -s "$out" ]; then echo "✓ đã có: $out"; return 0; fi
     echo ">>> tải $2 ..."
-    gdown --fuzzy "$1" -O "$out"
+    python3 -m gdown --fuzzy "$1" -O "$out"
     [ -s "$out" ] || { echo "✗ $2 tải về rỗng — kiểm quyền chia sẻ Drive ('Anyone with the link')."; return 1; }
 }
 
