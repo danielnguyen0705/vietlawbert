@@ -72,6 +72,18 @@ rsync -avP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
   --exclude "*.pdf" \
   ${LOCAL_DIR}/ ${REMOTE}:${REMOTE_DIR}/
 
+# 1a. ĐẨY SHARD CRAWL (1,7GB) lên box — crawl đã làm local, box bỏ qua cào, dùng shard này.
+#     Nội địa VN nên nhanh. LOCAL_SHARDS: nguồn shard trên laptop.
+LOCAL_SHARDS="${LOCAL_SHARDS:-/mnt/data/vietlawbert_data/raw_shards}"
+if [ -d "$LOCAL_SHARDS" ] && ls "$LOCAL_SHARDS"/*.gz >/dev/null 2>&1; then
+  echo ">>> [1a] Đẩy $(ls "$LOCAL_SHARDS"/*.gz | wc -l) shard lên box (box sẽ bỏ qua cào)..."
+  ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "mkdir -p ${REMOTE_DIR}/data/raw_shards"
+  rsync -azP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
+    "$LOCAL_SHARDS"/ ${REMOTE}:${REMOTE_DIR}/data/raw_shards/
+else
+  echo "[!] [1a] Không thấy shard ở $LOCAL_SHARDS — box sẽ PHẢI tự cào (chậm). Đặt LOCAL_SHARDS=... nếu khác."
+fi
+
 # Khử lỗi đường dẫn + thiết bị + VLQA_DIR trong .env của box (DATA_STORAGE_ROOT dùng REMOTE_DIR,
 # đúng cho cả user=root lẫn user thường; EMBED_DEVICE=cuda; VLQA_DIR trỏ thư mục tải VLQA bên dưới).
 ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "sed -i 's|DATA_STORAGE_ROOT=.*|DATA_STORAGE_ROOT=${REMOTE_DIR}/data|g; s|VLQA_DIR=.*|VLQA_DIR=${REMOTE_DIR}/VLQA|g; s|EMBED_DEVICE=.*|EMBED_DEVICE=cuda|g' ${REMOTE_DIR}/.env 2>/dev/null || true"
@@ -113,7 +125,8 @@ ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} bash -c "'
 '"
 
 # 4. GIÁM SÁT TIẾN TRÌNH THỰC THI THỜI GIAN THỰC
-echo ">>> [4/5] Đang giám sát chu trình huấn luyện & đánh giá khoa học..."
+echo ">>> [4/5] Giám sát + KÉO KẾT QUẢ về local mỗi vòng (proof tăng dần, lỡ box chết vẫn còn số)..."
+mkdir -p "${LOCAL_DIR}/outputs/benchmark/results" "${LOCAL_DIR}/outputs/logs/experiments"
 while true; do
   STATUS=$(ssh -p ${CLOUD_PORT} -o ConnectTimeout=5 -o StrictHostKeyChecking=no ${REMOTE} bash -c "'
     if [ -f ${REMOTE_DIR}/MASTER_DONE.flag ]; then
@@ -142,6 +155,9 @@ while true; do
     CURRENT_MODEL=$(ssh -p ${CLOUD_PORT} -o ConnectTimeout=5 -o StrictHostKeyChecking=no ${REMOTE} "grep -E 'TIẾN HÀNH CHO BACKBONE|GIAI ĐOẠN' ${REMOTE_DIR}/outputs/logs/experiments/master_orchestrator.log 2>/dev/null | tail -n 1" 2>/dev/null || true)
     LAST_LOG=$(ssh -p ${CLOUD_PORT} -o ConnectTimeout=5 -o StrictHostKeyChecking=no ${REMOTE} "tail -n 1 ${REMOTE_DIR}/outputs/logs/experiments/master_orchestrator.log 2>/dev/null" 2>/dev/null || true)
     echo "[$(date +'%H:%M:%S')] ${CURRENT_MODEL} | ${LAST_LOG}"
+    # Kéo kết quả + log về local (chỉ file nhỏ: CSV/JSONL/log) — incremental, lỡ box chết vẫn giữ số đã ra.
+    rsync -azq -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" ${REMOTE}:${REMOTE_DIR}/outputs/benchmark/results/ "${LOCAL_DIR}/outputs/benchmark/results/" 2>/dev/null || true
+    rsync -azq -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" ${REMOTE}:${REMOTE_DIR}/outputs/logs/experiments/ "${LOCAL_DIR}/outputs/logs/experiments/" 2>/dev/null || true
     sleep 45
   fi
 done
