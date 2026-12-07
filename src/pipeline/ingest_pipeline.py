@@ -110,9 +110,12 @@ class IngestPipelineWorker:
         batch_size: Optional[int] = None,
         device: Optional[str] = None,
         no_qdrant: bool = False,
+        fresh: bool = False,
     ):
         # no_qdrant: nạp ES + Mongo + (graph đọc shard riêng), BỎ embed + Qdrant → chạy được không cần GPU (Pha A local).
         self.no_qdrant = no_qdrant
+        # fresh: collection vừa WIPE → trùng-trong-run đã do corpus_gate chặn, KHỎI cần doc_exists (bỏ ~N round-trip mạng/văn bản).
+        self.fresh = fresh
         self.qdrant_host = qdrant_host or config.QDRANT_HOST
         self.qdrant_port = qdrant_port or config.QDRANT_PORT
         self.es_host = es_host or config.ES_HOST
@@ -266,7 +269,7 @@ class IngestPipelineWorker:
                         if eff_id:
                             doc_id = eff_id
 
-                    if not self.no_qdrant and self.qdrant.doc_exists(doc_id):
+                    if not self.no_qdrant and not self.fresh and self.qdrant.doc_exists(doc_id):
                         skipped_existing_docs += 1
                         continue
 
@@ -425,6 +428,7 @@ def main():
         batch_size=args.batch_size,
         device=args.device,
         no_qdrant=args.no_qdrant,
+        fresh=args.fresh,
     )
 
     if args.fresh:
