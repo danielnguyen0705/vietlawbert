@@ -6,6 +6,7 @@ Tự động khởi tạo Constraints & Indices và nạp quan hệ từ pipelin
 
 from __future__ import annotations
 
+import re
 import json
 import gzip
 import logging
