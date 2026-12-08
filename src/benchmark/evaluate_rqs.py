@@ -345,6 +345,11 @@ class ScientificBenchmarkRunner:
 
         self.samples = self.datasets.get("vietlawbench_1000") or (
             self.datasets.get("single_hop", []) + self.datasets.get("multi_hop", [])
+        ) or (
+            # Bộ hiện hành thay vietlawbench_1000 (đã bỏ): VLQA + multi-hop (đã chuẩn hoá query/gold).
+            self.datasets.get("vietlawbench_vlqa", [])
+            + self.datasets.get("multihop_temporal", [])
+            + self.datasets.get("multihop_reference", [])
         )
         self.vlqa_samples = self.datasets.get("vietlawbench_vlqa", [])
         self.model_path = model_path or config.BASE_MODEL_NAME
@@ -403,6 +408,9 @@ class ScientificBenchmarkRunner:
         """RQ2: Cắt lát thực tế vector để tìm điểm ngọt Pareto d* và đo đạc độ trễ P95."""
         logger.info("=== Đang thực thi RQ2: Phân tích đường biên tối ưu Pareto MRL ===")
         test_samples = self.samples[:100]
+        if not test_samples:
+            logger.warning("Bỏ qua RQ2: không có mẫu benchmark (self.samples rỗng).")
+            return
         queries = [s["query"] for s in test_samples]
 
         q_embs_full = self.encoder.encode(queries, is_query=True)

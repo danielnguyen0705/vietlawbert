@@ -113,6 +113,11 @@ def is_ground_truth_match(
         else:
             art_matched = False
 
+    # Gold cấp VĂN BẢN (VLQA/multihop: không điều/khoản) hoặc match_level='document'
+    # -> đối sánh theo doc_number, không đòi khớp điều luật (nếu đòi thì luôn trượt).
+    if match_level == "document" or (not gt_chunk and (not gt_article or str(gt_article).strip() == "")):
+        return doc_matched
+
     return doc_matched and art_matched
 
 
@@ -232,10 +237,27 @@ def load_benchmark(benchmark_dir: str | Path) -> Dict[str, List[Dict[str, Any]]]
                         continue
 
         ds_name = filename.replace(".jsonl", "")
-        datasets[ds_name] = samples
+        datasets[ds_name] = [_normalize_sample(s) for s in samples]
         logger.info("✓ Đã nạp thành công '%s': %d câu hỏi.", filename, len(samples))
 
     return datasets
+
+
+def _normalize_sample(s: Dict[str, Any]) -> Dict[str, Any]:
+    """Chuẩn hoá về schema chung cho mọi bộ (VLQA doc-level + multihop):
+    bảo đảm có 'query' và 'ground_truth_docs' = [{doc_number, article}]."""
+    if not s.get("query"):
+        s["query"] = s.get("question", "")
+    if not s.get("ground_truth_docs"):
+        dns = (
+            s.get("ground_truth_doc_numbers")
+            or ([s["ground_truth_doc_number"]] if s.get("ground_truth_doc_number") else [])
+            or s.get("relevant_laws")
+            or []
+        )
+        if dns:
+            s["ground_truth_docs"] = [{"doc_number": dn, "article": ""} for dn in dns]
+    return s
 
 
 def retrieve_by_mode(retriever: Any, query: str, top_k: int, mode: str) -> List[Dict[str, Any]]:

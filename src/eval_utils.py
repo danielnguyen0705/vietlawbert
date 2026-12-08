@@ -62,12 +62,17 @@ def build_candidate_pool(
             pool.append({"chunk_id": cid, "doc_number": str(doc or ""), "article": str(art or ""), "content": content})
 
     for s in samples:
-        _add(
-            s.get("ground_truth_chunk") or f"gold_{len(seen)}",
-            s.get("raw_content") or s.get("evidence_text", "N/A"),
-            s.get("ground_truth_doc_number", ""),
-            s.get("ground_truth_article", ""),
-        )
+        # Chỉ nhét gold vào pool khi có NỘI DUNG THẬT (bộ cũ clause-level). VLQA/multihop
+        # doc-level không mang text gold -> dựa pool ES thật, chấm khớp theo doc_number
+        # (tránh nhét chunk "N/A" gây nhiễu & tụt điểm giả tạo).
+        gold_content = s.get("raw_content") or s.get("evidence_text")
+        if gold_content:
+            _add(
+                s.get("ground_truth_chunk") or f"gold_{len(seen)}",
+                gold_content,
+                s.get("ground_truth_doc_number", ""),
+                s.get("ground_truth_article", ""),
+            )
 
     added = 0
     if es is not None:
