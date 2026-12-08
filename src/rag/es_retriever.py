@@ -200,3 +200,26 @@ class LegalElasticsearchRetriever:
     ) -> List[Dict[str, Any]]:
         """Alias tương thích ngược trỏ về search_sparse."""
         return self.search_sparse(query=query, top_k=top_k, must_be_effective=must_be_effective)
+
+    def chunks_by_doc_number(self, doc_number: str, size: int = 5) -> List[Dict[str, Any]]:
+        """Nạp các chunk THẬT của một văn bản theo doc_number (để đưa gold vào pool đánh giá
+        doc-level). Hậu lọc khớp CHÍNH XÁC doc_number để tránh nhiễu do analyzer."""
+        dn = str(doc_number or "").strip()
+        if not dn:
+            return []
+        try:
+            # term trên subfield .keyword = khớp CHÍNH XÁC (không qua analyzer tách "52/2014/QH13").
+            resp = self.client.search(
+                index=self.index_name,
+                query={"term": {"doc_number.keyword": dn}},
+                size=size,
+            )
+        except Exception as exc:
+            logger.warning("Không nạp được chunk gold theo doc_number '%s': %s", dn, exc)
+            return []
+        out = []
+        for hit in resp["hits"]["hits"]:
+            src = hit["_source"]
+            src["id"] = str(hit["_id"]); src["chunk_id"] = str(src.get("chunk_id") or hit["_id"])
+            out.append(src)
+        return out

@@ -73,6 +73,17 @@ def build_candidate_pool(
                 s.get("ground_truth_doc_number", ""),
                 s.get("ground_truth_article", ""),
             )
+        elif es is not None:
+            # Doc-level (VLQA/multihop): không có text gold -> nạp chunk THẬT của văn bản đích
+            # từ corpus để gold luôn CÓ trong pool, đo đúng khả năng xếp hạng của model
+            # (không phụ thuộc recall của BM25).
+            gdocs = s.get("ground_truth_docs") or (
+                [{"doc_number": s.get("ground_truth_doc_number")}] if s.get("ground_truth_doc_number") else []
+            )
+            for gd in gdocs:
+                for h in es.chunks_by_doc_number(gd.get("doc_number", ""), size=3):
+                    _add(h.get("chunk_id") or h.get("id"), h.get("content", ""),
+                         h.get("doc_number", ""), h.get("hierarchy_path", ""))
 
     added = 0
     if es is not None:

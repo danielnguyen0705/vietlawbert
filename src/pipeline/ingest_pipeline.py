@@ -351,8 +351,10 @@ class IngestPipelineWorker:
                 chunk_buffer.clear()
 
         except Exception as read_err:
-            logger.error("Lỗi đọc tệp shard %s: %s. Bỏ qua tệp này.", path.name, read_err)
-            return 0
+            # Lỗi (vd CUDA OOM khi embed) -> KHÔNG đánh dấu shard hoàn tất để lần sau nạp lại,
+            # tránh mất văn bản âm thầm. Trả None = thất bại (phân biệt với 0 chunk hợp lệ).
+            logger.error("Lỗi xử lý shard %s: %s. KHÔNG đánh dấu hoàn tất (sẽ nạp lại).", path.name, read_err)
+            return None
 
         gc.collect()
         logger.info(
@@ -467,7 +469,9 @@ def main():
             if f.name in completed_shards:
                 logger.info("[CHECKPOINT SKIP] Bỏ qua Shard đã nạp thành công: %s", f.name)
                 continue
-            worker.process_raw_shard(f)
+            res = worker.process_raw_shard(f)
+            if res is None:   # shard lỗi (OOM...) -> KHÔNG checkpoint, lần sau nạp lại
+                continue
             completed_shards.add(f.name)
             save_checkpoint(completed_shards)
     else:
