@@ -21,6 +21,8 @@ import json
 import time
 import random
 import argparse
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, FrozenSet
 
@@ -250,7 +252,7 @@ def fetch_content_chunks(client, doc_id: str, cap: int = 30) -> List[Dict[str, s
 
 def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: str,
           triplet_path: str, neo4j_client, gen_client, ver_client,
-          fetch_mult: int = 4, seed: int = 42) -> Dict[str, Any]:
+          fetch_mult: int = 4, seed: int = 42, workers: int = 10) -> Dict[str, Any]:
     random.seed(seed)
     rel_types = BUCKETS[bucket]
     leak, leak_info = load_leakage_pairs(triplet_path, neo4j_client)
@@ -259,77 +261,109 @@ def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: st
               f"Phải re-mine triplet trên graph hiện tại rồi SINH LẠI để chống rò rỉ thật.", flush=True)
     else:
         print(f"[Cổng 0] {leak_info.get('n_pairs',0)} cặp train để loại ({leak_info}).", flush=True)
-    pairs = fetch_doc_pairs(neo4j_client, rel_types, limit=target * fetch_mult * 3)
+    pairs = fetch_doc_pairs(neo4j_client, rel_types, limit=target * fetch_mult * 15)
     random.shuffle(pairs)
 
-    kept, stats = [], {"xet": 0, "leak_gate0": 0, "no_chunk": 0, "topic_mismatch": 0,
-                       "leak_docnum": 0, "single_hop": 0, "unfaithful": 0, "gen_err": 0}
+    # Cổng corpus: gold PHẢI nằm trong corpus đã embed (ES/Qdrant ~62k), không chỉ trong graph (~67k).
+    # Thiếu cổng này, câu multi-hop có thể trỏ tới văn bản bị cổng ingest loại → không thể truy xuất
+    # → coverage giả, Hit@k trần thấp (bug phát hiện 2026-12-08: temporal 22%, reference 54% gold trong corpus).
+    from configs.config import config as _cfg
+    from rag.es_retriever import LegalElasticsearchRetriever
+    _es = LegalElasticsearchRetriever(hosts=[_cfg.ES_HOST], index_name=_cfg.ES_INDEX_NAME)
+    _corpus_cache: Dict[str, bool] = {}
+
+    def _in_corpus(dn: str) -> bool:
+        k = norm_docnum(dn)
+        if k not in _corpus_cache:
+            _corpus_cache[k] = bool(_es.chunks_by_doc_number(k, size=1))
+        return _corpus_cache[k]
+
+    _before = len(pairs)
+    pairs = [p for p in pairs if _in_corpus(p["a_dn"]) and _in_corpus(p["b_dn"])]
+    print(f"[Cổng corpus] giữ {len(pairs)}/{_before} cặp có CẢ hai gold trong corpus embed.", flush=True)
+
+    kept, stats = [], {"corpus_pairs": len(pairs), "xet": 0, "leak_gate0": 0, "no_chunk": 0,
+                       "topic_mismatch": 0, "leak_docnum": 0, "single_hop": 0, "unfaithful": 0, "gen_err": 0}
     seen_pairs: Set[FrozenSet[str]] = set()
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     fout = open(out_path, "w", encoding="utf-8")   # ghi tăng dần, flush mỗi câu — không mất nếu bị ngắt
 
-    for p in pairs:
-        if len(kept) >= target:
-            break
-        key = frozenset((p["a_id"], p["b_id"]))
-        if key in seen_pairs:
-            continue
-        seen_pairs.add(key)
-        stats["xet"] += 1
+    # Đa luồng: các cổng gọi LLM (gen + 3 verifier) là I/O-bound → ThreadPoolExecutor tăng tốc ~workers lần.
+    # Khoá: write_lock cho file/kept/stats/seen; neo_lock serialize truy vấn Neo4j (nhanh, tránh tranh session).
+    write_lock = threading.Lock()
+    neo_lock = threading.Lock()
+    stop = threading.Event()
 
-        if frozenset((norm_docnum(p["a_dn"]), norm_docnum(p["b_dn"]))) in leak:   # Cổng 0 (theo doc_number)
-            stats["leak_gate0"] += 1
-            continue
-        a_ch = fetch_content_chunks(neo4j_client, p["a_id"])
-        b_ch = fetch_content_chunks(neo4j_client, p["b_id"])
+    def _bump(key):
+        with write_lock:
+            stats[key] += 1
+
+    def _process(p):
+        if stop.is_set():
+            return None
+        key = frozenset((p["a_id"], p["b_id"]))
+        with write_lock:
+            if key in seen_pairs:
+                return None
+            seen_pairs.add(key)
+            stats["xet"] += 1
+        if frozenset((norm_docnum(p["a_dn"]), norm_docnum(p["b_dn"]))) in leak:   # Cổng 0
+            _bump("leak_gate0"); return None
+        with neo_lock:
+            a_ch = fetch_content_chunks(neo4j_client, p["a_id"])
+            b_ch = fetch_content_chunks(neo4j_client, p["b_id"])
         if not a_ch or not b_ch:                          # Cổng 1
-            stats["no_chunk"] += 1
-            continue
+            _bump("no_chunk"); return None
         best = pick_best_chunk_pair(a_ch, b_ch)           # Cổng 2
         if not best:
-            stats["no_chunk"] += 1
-            continue
-        if best[2] < MIN_JACCARD:                         # ghép nhầm chủ đề → bỏ
-            stats["topic_mismatch"] += 1
-            continue
+            _bump("no_chunk"); return None
+        if best[2] < MIN_JACCARD:                         # ghép nhầm chủ đề
+            _bump("topic_mismatch"); return None
         ca, cb, _ = best
-
         gen = _parse_json(_chat(gen_client, gen_model, _GEN_SYS.format(rel=p["rel"]),
                                 _GEN_USER.format(a=ca.get("gen_content", ca["content"]),
                                                  b=cb.get("gen_content", cb["content"]),
                                                  a_dn=p["a_dn"], b_dn=p["b_dn"])))
         q, ans = gen.get("question", ""), gen.get("answer", "")
         if not q or not ans:
-            stats["gen_err"] += 1
-            continue
+            _bump("gen_err"); return None
         if leaks_doc_number(q, p["a_dn"], p["b_dn"]):     # Cổng 3
-            stats["leak_docnum"] += 1
-            continue
-        # Cổng 4a: ablation — câu phải CẦN CẢ HAI
+            _bump("leak_docnum"); return None
         du_a = _parse_json(_chat(ver_client, ver_model, _NEC_SYS, _NEC_USER.format(q=q, t=ca["content"]))).get("du")
         du_b = _parse_json(_chat(ver_client, ver_model, _NEC_SYS, _NEC_USER.format(q=q, t=cb["content"]))).get("du")
-        if du_a is True or du_b is True:
-            stats["single_hop"] += 1
-            continue
-        # Cổng 4b: faithfulness
+        if du_a is True or du_b is True:                  # Cổng 4a: cần CẢ HAI
+            _bump("single_hop"); return None
         faith = _parse_json(_chat(ver_client, ver_model, _FAITH_SYS,
                                   _FAITH_USER.format(q=q, ans=ans, a=ca["content"], b=cb["content"]))).get("trung_thuc")
-        if faith is False:
-            stats["unfaithful"] += 1
-            continue
+        if faith is False:                                # Cổng 4b: faithfulness
+            _bump("unfaithful"); return None
+        return {"question": q.strip(),
+                "relevant_laws": [norm_docnum(p["a_dn"]), norm_docnum(p["b_dn"])],
+                "answer": ans.strip(),
+                "relevant_chunks": [ca["chunk_id"], cb["chunk_id"]],
+                "bucket": bucket, "relation_type": p["rel"]}
 
-        item = {
-            "qid": f"MH_{bucket[:4]}_{len(kept):04d}",
-            "question": q.strip(),
-            "relevant_laws": [norm_docnum(p["a_dn"]), norm_docnum(p["b_dn"])],
-            "answer": ans.strip(),
-            "relevant_chunks": [ca["chunk_id"], cb["chunk_id"]],
-            "bucket": bucket,
-            "relation_type": p["rel"],
-        }
-        kept.append(item)
-        fout.write(json.dumps(item, ensure_ascii=False) + "\n"); fout.flush()
+    ex = ThreadPoolExecutor(max_workers=workers)
+    futures = [ex.submit(_process, p) for p in pairs]
+    try:
+        for fut in as_completed(futures):
+            item = fut.result()
+            if not item:
+                continue
+            with write_lock:
+                if len(kept) >= target:
+                    stop.set(); break
+                item["qid"] = f"MH_{bucket[:4]}_{len(kept):04d}"
+                kept.append(item)
+                fout.write(json.dumps(item, ensure_ascii=False) + "\n"); fout.flush()
+                if len(kept) % 10 == 0:
+                    print(f"[{bucket}] giữ {len(kept)}/{target} (xét {stats['xet']})", flush=True)
+                if len(kept) >= target:
+                    stop.set(); break
+    finally:
+        stop.set()
+        ex.shutdown(wait=False, cancel_futures=True)
 
     fout.close()
     stats["giu_lai"] = len(kept)
@@ -352,6 +386,7 @@ def main():
     ap.add_argument("--ver-model", default="gemini-3.6-flash")
     ap.add_argument("--out", required=True)
     ap.add_argument("--triplets", default="outputs/artifacts/triplets/hin_triplets.parquet")
+    ap.add_argument("--workers", type=int, default=10)
     args = ap.parse_args()
 
     from database.neo4j_client import Neo4jClient
@@ -360,7 +395,7 @@ def main():
     ver_client = _make_client("EVAL_API_BASE", "EVAL_API_KEY")
     try:
         stats = build(args.bucket, args.target, args.gen_model, args.ver_model, args.out,
-                      args.triplets, neo, gen_client, ver_client)
+                      args.triplets, neo, gen_client, ver_client, workers=args.workers)
     finally:
         neo.close()
     print("THỐNG KÊ:", json.dumps(stats, ensure_ascii=False))

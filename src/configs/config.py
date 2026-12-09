@@ -149,6 +149,8 @@ class Config:
     # Mặc định BẬT; thay cho cơ chế graph-cosine re-score (gây hại — xem RQ3 31/10).
     GRAPH_EXPANSION: bool = os.getenv("GRAPH_EXPANSION", "1") in ("1","true","True")
     GRAPH_EXPANSION_TOP_M: int = int(os.getenv("GRAPH_EXPANSION_TOP_M", 5))
+    # Trọng số danh sách expansion trong weighted-RRF (<1: chống query-drift; tune trên tập gán nhãn).
+    GRAPH_EXP_WEIGHT: float = float(os.getenv("GRAPH_EXP_WEIGHT", 0.3))
 
     # ==============================================================================
     # 5. THU THẬP DỮ LIỆU & OCR PIPELINE

@@ -1,0 +1,3 @@
+﻿So_Sanh,p_value_NDCG@10
+Hybrid vs Dense-only,1.25e-02
+Hybrid+Graph vs Hybrid,3.15e-05

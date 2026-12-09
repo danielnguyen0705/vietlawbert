@@ -1,0 +1,16 @@
+﻿Sample_ID,Query,Faithfulness,Answer_Relevance,Context_Precision,Judge_Reasoning
+1,Thưa luật sư tôi có đăng ký kết hôn trên pháp luật nhưng nay vợ chồng bỏ nhau th...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+2,Ai có quyền điều hành hoạt động của liên hiệp hợp tác xã?...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+3,Trình tự đăng ký hành nghề dịch vụ kế toán được quy định như thế nào?...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+4,Thời hạn giải quyết hồ sơ nhận con nuôi là bao nhiêu ngày?...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+5,Hoạt động chuyển giao công nghệ trong cơ sở giáo dục đại học gồm những hoạt động...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+6,Trong thời gian tập sự hành nghề công chứng người tập sự có được ký văn bản công...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+7,Các trường hợp nào kiểm toán viên hành nghề bị đình chỉ hành nghề kiểm toán?...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+8,Lao động nữ có thể xin kéo dài thời hạn nghỉ thai sản không?...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+9,Liên quan đến xử phạt chính về hình sự thì có áp dụng hình thức xử phạt là cảnh ...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+10,"Vị trí, chức năng và cơ cấu tổ chức của Ủy ban thường vụ Quốc hội được quy định ...",0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+11,Mở máy phát điện gây ồn vượt quá quy chuẩn kỹ thuật bị xử phạt hành chính như th...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+12,Thời hiệu xử phạt vi phạm hành chính đối với con cái có hành vi ép buộc cha mẹ đ...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+13,Đăng ký xe ô tô lần đầu thì được cấp giấy trong bao lâu?...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+14,Sinh viên sư phạm được hỗ trợ chi phí sinh hoạt bao nhiêu một tháng?...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403
+15,Có phải tiến hành công chứng hợp đồng tặng cho quyền sử dụng đất khi bố mẹ tặng ...,0.5,0.5,0.5,Lỗi phân tích phản hồi LLM: Error code: 403

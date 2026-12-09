@@ -119,5 +119,7 @@
     "verified_at": "2026-08-16",
     "note": "Official VBPL frontend enum N8 and Vietnamese label map aB."
   },
-  "dynamic_keys": {}
+  "dynamic_keys": {
+    "documentNamesByType:17": "CAN_CU_THONG_TU_SO_85_2019_TT_BTC_NGAY_29_THANG_11_NAM_2019_CUA_BO_TAI_CHINH_VE_HUONG_DAN_VE_PHI_VA_LE_PHI_THUOC_QUYEN_QUYET_INH_CUA_HOI_ONG_NHAN_DAN_TINH_THANH_PHO_TRUC_THUOC_TRUNG_UONG"
+  }
 }

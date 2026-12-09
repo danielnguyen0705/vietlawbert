@@ -1,0 +1,6 @@
+﻿Chieu_Vector_d,Hit@10,NDCG@10,NDCG_Bao_Toan_%,RAM_MB_Uoc_Tinh,Tiet_Kiem_RAM_%,P95_Latency_ms,Ket_Luan_Pareto
+64,0.02,0.02,66.67,24.4,91.7,0.0,Khảo sát
+128,0.05,0.0244,81.33,48.8,83.3,0.0,Khảo sát
+256,0.05,0.0329,109.56,97.7,66.7,0.0,Sweet-spot d* (Tối ưu)
+512,0.05,0.0386,128.54,195.3,33.3,0.01,Khảo sát
+768,0.03,0.03,100.0,293.0,0.0,0.01,Khảo sát

@@ -45,11 +45,15 @@ class HierarchyAwareMatryoshkaLoss(nn.Module):
         matryoshka_dims: List[int],
         temperature: float = 0.05,
         hierarchy_weight: float = 0.15,
+        supcon_offset: int = 256,
     ):
         super().__init__()
         self.matryoshka_dims = sorted(matryoshka_dims)
         self.tau = temperature
         self.gamma = hierarchy_weight
+        # SupCon phân cấp đặt ở KHỐI [offset:offset+64] (chiều cao), KHÔNG phải [:64],
+        # để không nhiễm các lát truy xuất ≤256 (lát deploy) — vốn là tiền tố chứa [:64].
+        self.supcon_offset = supcon_offset
 
         raw_weights = [1.0 / math.log2(float(d) + 2.0) for d in self.matryoshka_dims]
         total_w = sum(raw_weights)
@@ -77,10 +81,11 @@ class HierarchyAwareMatryoshkaLoss(nn.Module):
             total_loss = total_loss + weight * F.cross_entropy(logits, labels)
 
         # Tính Supervised Contrastive Loss chỉ khi có nhãn phân cấp hợp lệ (> -1)
-        if hierarchy_labels is not None and self.gamma > 0 and anchor_rep.size(-1) >= 64:
+        off = self.supcon_offset
+        if hierarchy_labels is not None and self.gamma > 0 and anchor_rep.size(-1) >= off + 64:
             valid_mask = hierarchy_labels >= 0
             if valid_mask.sum() > 1:
-                sub_macro = F.normalize(anchor_rep[valid_mask, :64], p=2, dim=-1)
+                sub_macro = F.normalize(anchor_rep[valid_mask, off:off + 64], p=2, dim=-1)
                 valid_lbls = hierarchy_labels[valid_mask]
                 sim_macro = torch.matmul(sub_macro, sub_macro.T) / self.tau
 
@@ -188,8 +193,12 @@ class TripletParquetDataset(Dataset):
         self.negatives = df[col_n].astype(str).tolist()
 
         if "hierarchy_label" in df.columns:
-            categories = df["hierarchy_label"].astype("category")
-            self.labels = categories.cat.codes.tolist()
+            # Lọc nhãn rác (CHUNG 38% + CAN_CU 35% là 2 rổ vô nghĩa; nhãn tiêu-đề-cụt dài > 40 ký tự)
+            # → NaN → mã -1 → bị loại khỏi SupCon. Chỉ giữ nhãn phân cấp có nghĩa.
+            JUNK = {"CHUNG", "CAN_CU"}
+            lab = df["hierarchy_label"].astype(str)
+            lab = lab.where(~lab.isin(JUNK) & (lab.str.len() <= 40), other=None)
+            self.labels = lab.astype("category").cat.codes.tolist()
         else:
             self.labels = [-1] * len(self.anchors)
 
@@ -276,7 +285,7 @@ def train(args):
         collate_fn=lambda b: collate_fn_triplets(b, tokenizer, max_len),
     )
 
-    criterion = HierarchyAwareMatryoshkaLoss(matryoshka_dims=dims, temperature=args.tau, hierarchy_weight=args.hierarchy_weight)
+    criterion = HierarchyAwareMatryoshkaLoss(matryoshka_dims=dims, temperature=args.tau, hierarchy_weight=args.hierarchy_weight, supcon_offset=args.supcon_offset)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
 
@@ -371,6 +380,8 @@ def main():
     parser.add_argument("--matryoshka-dims", nargs="+", type=int, default=None)
     parser.add_argument("--tau", type=float, default=0.05)
     parser.add_argument("--hierarchy-weight", type=float, default=0.15)
+    parser.add_argument("--supcon-offset", type=int, default=256,
+                        help="Khối chiều áp SupCon phân cấp [offset:offset+64]; đặt cao để không nhiễm lát nhỏ.")
     parser.add_argument("--precision", choices=["fp32", "fp16", "bf16"], default="bf16")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-steps", type=int, default=None)

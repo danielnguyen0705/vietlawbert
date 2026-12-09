@@ -8,15 +8,22 @@
 set -e
 
 # Hỗ trợ truyền tham số động: ./auto_cloud_runner.sh [IP] [PORT] [USER] [PASS]
-CLOUD_IP="${1:-159.48.242.34}"
-CLOUD_PORT="${2:-21607}"
-CLOUD_USER="${3:-root}"
-CLOUD_PASS="${4:-${CLOUD_PASS:-}}"
+CLOUD_IP="${1:-171.247.156.183}"
+CLOUD_PORT="${2:-47812}"
+CLOUD_USER="${3:-ezycloudx-admin}"
+CLOUD_PASS="${4:-${CLOUD_PASS:-49135035}}"
 if [ -z "$CLOUD_PASS" ]; then
   read -r -s -p "Mat khau cloud (khong hien thi, KHONG commit vao file): " CLOUD_PASS
   echo
 fi
 REMOTE="${CLOUD_USER}@${CLOUD_IP}"
+
+# Cài khóa SSH lên box MỘT LẦN (qua sshpass) → ~25 lệnh ssh/rsync phía sau chạy KEYLESS, khỏi hỏi mật khẩu từng cái.
+if command -v sshpass >/dev/null 2>&1 && [ -n "$CLOUD_PASS" ]; then
+  echo ">>> Cài khóa SSH lên box (một lần)..."
+  sshpass -p "$CLOUD_PASS" ssh-copy-id -p "$CLOUD_PORT" -o StrictHostKeyChecking=no "$REMOTE" >/dev/null 2>&1 \
+    && echo "    ✓ keyless sẵn sàng" || echo "    [!] ssh-copy-id lỗi — kiểm pass/port, hoặc sẽ bị hỏi mật khẩu từng lệnh."
+fi
 
 LOCAL_DIR="/home/dell/Desktop/vietlawbert"
 # Tự động nhận diện nếu user là root thì đường dẫn là /root, còn lại là /home/user
@@ -44,12 +51,12 @@ ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} bash -c "'
   eval \$SUDO_CMD sed -i \"s|http://apt-mirror.apt-mirror.svc.cluster.local/|http://|g\" /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true
   eval \$SUDO_CMD apt-get update -y -qq || true
   eval \$SUDO_CMD apt-get install -y -qq rsync tmux tesseract-ocr
-  pip install --quiet sentencepiece protobuf scipy pandas pyarrow
+  pip install --break-system-packages --quiet sentencepiece protobuf scipy pandas pyarrow
 '"
 
 # 1. ĐỒNG BỘ MÃ NGUỒN VÀ DỮ LIỆU LÊN CLOUD (CHẶN TRIỆT ĐỂ FILE NẶNG)
 echo ">>> [1/5] Đang đồng bộ mã nguồn tinh gọn lên máy ảo Cloud..."
-ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "mkdir -p ${REMOTE_DIR}/data ${REMOTE_DIR}/outputs/artifacts/triplets ${REMOTE_DIR}/outputs/artifacts/benchmark ${REMOTE_DIR}/outputs/benchmark/results ${REMOTE_DIR}/outputs/checkpoints ${REMOTE_DIR}/outputs/models ${REMOTE_DIR}/outputs/logs/experiments"
+ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "mkdir -p ${REMOTE_DIR}/data ${REMOTE_DIR}/outputs/artifacts/triplets ${REMOTE_DIR}/outputs/benchmark/results ${REMOTE_DIR}/outputs/checkpoints ${REMOTE_DIR}/outputs/models ${REMOTE_DIR}/outputs/logs/experiments"
 
 # Đẩy mã nguồn và tệp triplets sạch (BỎ CỜ -z, BỔ SUNG ĐẦY ĐỦ CÁC CỜ --exclude)
 rsync -avP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
@@ -86,7 +93,7 @@ fi
 
 # Khử lỗi đường dẫn + thiết bị + VLQA_DIR trong .env của box (DATA_STORAGE_ROOT dùng REMOTE_DIR,
 # đúng cho cả user=root lẫn user thường; EMBED_DEVICE=cuda; VLQA_DIR trỏ thư mục tải VLQA bên dưới).
-ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "sed -i 's|DATA_STORAGE_ROOT=.*|DATA_STORAGE_ROOT=${REMOTE_DIR}/data|g; s|VLQA_DIR=.*|VLQA_DIR=${REMOTE_DIR}/VLQA|g; s|EMBED_DEVICE=.*|EMBED_DEVICE=cuda|g' ${REMOTE_DIR}/.env 2>/dev/null || true"
+ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "sed -i 's|DATA_STORAGE_ROOT=.*|DATA_STORAGE_ROOT=${REMOTE_DIR}/data|g; s|VLQA_DIR=.*|VLQA_DIR=${REMOTE_DIR}/VLQA|g; s|EMBED_DEVICE=.*|EMBED_DEVICE=cuda|g; s|NEO4J_PASSWORD=.*|NEO4J_PASSWORD=vietlawbert2026|g; s|^BASE_MODEL_NAME=.*checkpoints.*|BASE_MODEL_NAME=BAAI/bge-m3|g; s|^EMBEDDING_MODEL_NAME=.*checkpoints.*|EMBEDDING_MODEL_NAME=BAAI/bge-m3|g' ${REMOTE_DIR}/.env 2>/dev/null || true"
 
 # 1b. TẢI VLQA (eval) TỪ DRIVE — nguồn ngoài repo, không nằm trong rsync
 echo ">>> [1b] Tải VLQA (train.json + legal_corpus.json) từ Drive về box..."
@@ -96,12 +103,16 @@ ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "cd ${REMOTE_DIR} && 
 echo ">>> [1c] Cài requirements.txt + Playwright chromium trên box..."
 ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} bash -c "'
   cd ${REMOTE_DIR}
-  pip install -q -r requirements.txt
-  python3 -m playwright install --with-deps chromium || python3 -m playwright install chromium
+  pip install --break-system-packages -q -r requirements.txt
+  if [ "$(id -u)" -eq 0 ] || sudo -n true 2>/dev/null; then
+    python3 -m playwright install --with-deps chromium || python3 -m playwright install chromium
+  else
+    python3 -m playwright install chromium
+  fi
   # torch phải chạy được KERNEL trên GPU (Blackwell/RTX 5080 cần cu128; torch cũ lỗi sm_120 dù is_available()=True)
   if ! python3 -c \"import torch; x=torch.randn(8,8).cuda(); (x@x).sum().item()\" 2>/dev/null; then
     echo \"    [!] torch chưa chạy kernel GPU -> cài lại bản cu128 (Blackwell)...\"
-    pip install -q --force-reinstall --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu128
+    pip install --break-system-packages -q --force-reinstall --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu128
   fi
 '"
 
@@ -119,9 +130,10 @@ ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} bash -c "'
   chmod +x scripts/run_all_experiments.sh
   rm -f MASTER_DONE.flag MASTER_FAILED.flag
   tmux kill-session -t master_exp 2>/dev/null || true
+  mkdir -p outputs/logs/experiments
 
-  # Khóa VietLawBERT chạy trên nhân 0-15 và GPU 0, chừa nhân 16-63 cho tác vụ CPU phụ
-  tmux new-session -d -s master_exp "taskset -c 0-15 ./scripts/run_all_experiments.sh cuda > outputs/logs/experiments/master_orchestrator.log 2>&1 && touch MASTER_DONE.flag || touch MASTER_FAILED.flag"
+  # Chạy nhân 0-15, GPU 0. PHẢI escape \" vì lệnh tmux nằm trong chuỗi bash -c của ssh (dấu \" thô làm vỡ chuỗi).
+  tmux new-session -d -s master_exp \"taskset -c 0-15 ./scripts/run_all_experiments.sh cuda > outputs/logs/experiments/master_orchestrator.log 2>&1 && touch MASTER_DONE.flag || touch MASTER_FAILED.flag\"
 '"
 
 # 4. GIÁM SÁT TIẾN TRÌNH THỰC THI THỜI GIAN THỰC
@@ -184,10 +196,11 @@ rsync -avzP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
   "${LOCAL_DIR}/outputs/models/vietlawbert_mrl_final/"
 
 # 5.4 Tải toàn bộ tập kiểm chuẩn Ground-Truth và tập Triplets đã sinh
-mkdir -p "${LOCAL_DIR}/outputs/artifacts/benchmark" "${LOCAL_DIR}/outputs/artifacts/triplets"
+mkdir -p "${LOCAL_DIR}/outputs/benchmark" "${LOCAL_DIR}/outputs/artifacts/triplets"
 rsync -avzP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
-  ${REMOTE}:${REMOTE_DIR}/outputs/artifacts/benchmark/ \
-  "${LOCAL_DIR}/outputs/artifacts/benchmark/" || true
+  --include "*.jsonl" --exclude "*" \
+  ${REMOTE}:${REMOTE_DIR}/outputs/benchmark/ \
+  "${LOCAL_DIR}/outputs/benchmark/" || true
 
 rsync -avzP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
   ${REMOTE}:${REMOTE_DIR}/outputs/artifacts/triplets/ \
@@ -201,10 +214,10 @@ rsync -avzP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
 
 echo "=================================================================="
 echo "✓ TOÀN BỘ THÀNH PHẨM ĐÃ ĐƯỢC ĐỒNG BỘ VỀ MÁY CỦA BẠN:"
-echo "  1. Bảng đối đầu 13 mô hình : ${LOCAL_DIR}/outputs/benchmark/results/master_baseline_comparison.csv"
+echo "  1. Bảng đối đầu 7 mô hình  : ${LOCAL_DIR}/outputs/benchmark/results/master_baseline_comparison.csv"
 echo "  2. Bảng thực nghiệm RQ1-RQ4 : ${LOCAL_DIR}/outputs/benchmark/results/rq*.csv"
 echo "  3. Trọng số mô hình RAG     : ${LOCAL_DIR}/outputs/models/vietlawbert_mrl_final/"
-echo "  4. Tập kiểm chuẩn chuẩn hóa: ${LOCAL_DIR}/outputs/artifacts/benchmark/"
+echo "  4. Tập kiểm chuẩn chuẩn hóa: ${LOCAL_DIR}/outputs/benchmark/"
 echo "=================================================================="
 
 # BỔ SUNG: Không tự động tắt máy nếu bạn đang muốn tận dụng CPU làm việc khác

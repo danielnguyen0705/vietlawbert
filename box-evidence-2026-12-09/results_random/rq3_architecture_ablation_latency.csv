@@ -1,0 +1,5 @@
+﻿Architecture_Mode,Hit@10,NDCG@10,Latency_Mean_ms,Latency_P95_ms,SLA_Verification
+sparse_only,0.06,0.06,230.71,722.99,Vượt ngưỡng SLA
+dense_only,0.1,0.0767,16.24,39.16,Đạt SLA (<500ms)
+hybrid,0.08,0.0726,253.75,787.3,Vượt ngưỡng SLA
+hybrid_graph,0.1,0.0704,274.89,825.62,Vượt ngưỡng SLA

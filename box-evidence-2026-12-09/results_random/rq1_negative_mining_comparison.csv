@@ -1,0 +1,3 @@
+﻿Strategy,Mean_NDCG@10,P_Value,Significance
+BM25 Hard Negatives,0.08,-,-
+HIN-RWR Guided (Ours),0.2201,6.58e-04,p < 0.01 (Vượt trội)

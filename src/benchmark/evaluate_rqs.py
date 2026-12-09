@@ -12,8 +12,10 @@ from __future__ import annotations
 import os
 import re
 import csv
+import gc
 import json
 import time
+import random
 import logging
 from configs.logging_config import get_subsystem_logger
 import argparse
@@ -36,6 +38,32 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | [%(levelname)s] | 
 logger = get_subsystem_logger("benchmark", "eval_rqs")
 
 
+def _safe_max_tokens(cfg, default: int = 256) -> int:
+    """Giới hạn số token an toàn theo bảng position-embedding thật của backbone.
+    PhoBERT/bkai (RoBERTa, max_position_embeddings=258, pad_token_id=1) chỉ chịu được
+    ~255 token; vượt ngưỡng → gather position-embedding out of bounds → CUDA device-side
+    assert làm hỏng toàn bộ context (các model sau crash dây chuyền)."""
+    max_pos = int(getattr(cfg, "max_position_embeddings", 0) or 0)
+    if max_pos <= 0:
+        return default
+    pad_idx = int(getattr(cfg, "pad_token_id", 0) or 0)
+    model_type = (getattr(cfg, "model_type", "") or "").lower()
+    if "roberta" in model_type or pad_idx > 0:
+        limit = max_pos - pad_idx - 2  # RoBERTa đánh số vị trí từ pad_idx+1
+    else:
+        limit = max_pos
+    return max(8, limit)
+
+
+def _pick(samples, n: int, seed: int = 42):
+    """Lấy n mẫu NGẪU NHIÊN (seed cố định → tái lập), thay vì n mẫu đầu file —
+    tránh lệch khi VLQA xếp theo thứ tự. Trả toàn bộ nếu n<=0 hoặc n>=len."""
+    samples = list(samples)
+    if n <= 0 or n >= len(samples):
+        return samples
+    return random.Random(seed).sample(samples, n)
+
+
 class UniversalEncoderWrapper:
     """Nạp và suy luận chuẩn hóa cho mọi kiến trúc Encoder: SBERT, HuggingFace AutoModel, Seq2Seq."""
     def __init__(self, model_id_or_path: str, device: str = "cpu", slice_dim: Optional[int] = None, is_e5: bool = False):
@@ -50,6 +78,7 @@ class UniversalEncoderWrapper:
 
             model_cfg = AutoConfig.from_pretrained(str(path_obj), trust_remote_code=True)
             self.tokenizer = AutoTokenizer.from_pretrained(str(path_obj), trust_remote_code=True)
+            self.max_tokens = _safe_max_tokens(model_cfg)
 
             is_seq2seq = getattr(model_cfg, "is_encoder_decoder", False)
             if (path_obj / "model_meta.json").exists():
@@ -83,11 +112,18 @@ class UniversalEncoderWrapper:
             try:
                 self.sbert = SentenceTransformer(model_id_or_path, device=device)
                 self.is_custom = False
+                try:
+                    safe = _safe_max_tokens(self.sbert._first_module().auto_model.config)
+                    cur = self.sbert.max_seq_length or safe
+                    self.sbert.max_seq_length = min(cur, safe)
+                except Exception:
+                    pass
             except Exception:
                 logger.info("Nạp trực tiếp qua HuggingFace AutoModel: %s", model_id_or_path)
                 self.is_custom = True
                 model_cfg = AutoConfig.from_pretrained(model_id_or_path, trust_remote_code=True)
                 self.tokenizer = AutoTokenizer.from_pretrained(model_id_or_path, trust_remote_code=True)
+                self.max_tokens = _safe_max_tokens(model_cfg)
                 if getattr(model_cfg, "is_encoder_decoder", False):
                     full_seq = AutoModelForSeq2SeqLM.from_pretrained(model_id_or_path, config=model_cfg).to(device)
                     self.core_encoder = full_seq.get_encoder()
@@ -110,7 +146,7 @@ class UniversalEncoderWrapper:
             all_embs = []
             for i in range(0, len(texts), batch_size):
                 batch_texts = texts[i : i + batch_size]
-                tok = self.tokenizer(batch_texts, padding=True, truncation=True, max_length=256, return_tensors="pt").to(self.device)
+                tok = self.tokenizer(batch_texts, padding=True, truncation=True, max_length=min(getattr(self, "max_tokens", 256), 256), return_tensors="pt").to(self.device)
                 encoder_inputs = {k: v for k, v in tok.items() if k in ["input_ids", "attention_mask"]}
                 
                 with torch.no_grad():
@@ -226,8 +262,8 @@ class MultiModelBaselineComparator:
             if ds_name == "vietlawbench_1000" and len(self.datasets) > 1:
                 continue
 
-            test_samples = samples[:200]
-            logger.info("=== ĐỐI CHUẨN MASTER BENCHMARK: %s (%d MẪU) ===", ds_name.upper(), len(test_samples))
+            test_samples = _pick(samples, 200)
+            logger.info("=== ĐỐI CHUẨN MASTER BENCHMARK: %s (%d MẪU, random seed=42) ===", ds_name.upper(), len(test_samples))
 
             # Kho ứng viên có hard-negative BM25 cùng chủ đề (findings C1) — chống bão hòa điểm 1.0.
             candidate_pool_dicts = build_candidate_pool(test_samples, es=es, per_query_hard=20)
@@ -261,8 +297,10 @@ class MultiModelBaselineComparator:
                             lbl = f"{display_name} (Zero-shot @ d={d})"
                             eval_results[lbl] = agg; ndcg_vectors[lbl] = vec
                             meta[lbl] = {"backbone": display_name, "variant": "Zero-shot", "d": d}
+                        del wrap_zero; gc.collect(); torch.cuda.empty_cache()
                     except Exception as ex:
                         logger.warning("Bỏ qua bản gốc [%s]: %s", display_name, ex)
+                        gc.collect(); torch.cuda.empty_cache()
 
                 ckpt_path = Path(ckpt_override) if ckpt_override else (self.checkpoints_dir / model_id.replace("/", "_"))
                 if ckpt_path.exists():
@@ -272,8 +310,10 @@ class MultiModelBaselineComparator:
                             lbl = f"{display_name} (Ours-MRL @ d={d})"
                             eval_results[lbl] = agg; ndcg_vectors[lbl] = vec
                             meta[lbl] = {"backbone": display_name, "variant": "Ours-MRL", "d": d}
+                        del wrap_ft; gc.collect(); torch.cuda.empty_cache()
                     except Exception as ex:
                         logger.warning("Lỗi fine-tune sweep [%s]: %s", display_name, ex)
+                        gc.collect(); torch.cuda.empty_cache()
 
             # Proposed Model để đối chứng ý nghĩa: bản Fine-tuned ở lát triển khai d=256
             proposed_key = (next((k for k in eval_results if "Ours-MRL @ d=256" in k), None)
@@ -363,13 +403,16 @@ class ScientificBenchmarkRunner:
             es_hard = LegalElasticsearchRetriever(hosts=[config.ES_HOST], index_name=config.ES_INDEX_NAME)
         except Exception as ex:
             logger.warning("Không kết nối ES cho hard-negative pool (%s) — nguy cơ bão hòa còn.", ex)
-        self.candidate_pool_dicts = build_candidate_pool(self.samples[:300], es=es_hard, per_query_hard=15)
+        # Random-subset (seed cố định) thay vì lấy mẫu đầu file; pool dựng từ chính tập này
+        # nên test (các lát [:100]/[:50]) LUÔN là con của pool-samples → gold luôn có trong pool.
+        self._eval_pool_samples = _pick(self.samples, 300)
+        self.candidate_pool_dicts = build_candidate_pool(self._eval_pool_samples, es=es_hard, per_query_hard=15)
         self.candidate_texts = [c["content"] for c in self.candidate_pool_dicts]
 
     def evaluate_rq1_negative_mining(self, out_path: Path):
         """RQ1: Đối chứng thực nghiệm 3 chiến lược khai phá mẫu âm."""
         logger.info("=== Đang thực thi RQ1: Đánh giá cơ chế khai phá mẫu âm HIN-RWR ===")
-        test_samples = self.samples[:100]
+        test_samples = self._eval_pool_samples[:100]
 
         from rag.es_retriever import LegalElasticsearchRetriever
         es = LegalElasticsearchRetriever(hosts=[config.ES_HOST], index_name=config.ES_INDEX_NAME)
@@ -407,7 +450,7 @@ class ScientificBenchmarkRunner:
     def evaluate_rq2_pareto_mrl(self, out_path: Path):
         """RQ2: Cắt lát thực tế vector để tìm điểm ngọt Pareto d* và đo đạc độ trễ P95."""
         logger.info("=== Đang thực thi RQ2: Phân tích đường biên tối ưu Pareto MRL ===")
-        test_samples = self.samples[:100]
+        test_samples = self._eval_pool_samples[:100]
         if not test_samples:
             logger.warning("Bỏ qua RQ2: không có mẫu benchmark (self.samples rỗng).")
             return
@@ -473,7 +516,7 @@ class ScientificBenchmarkRunner:
     def evaluate_rq3_latency_ablation(self, out_path: Path):
         """RQ3: Ablation Study 4 chế độ truy xuất và kiểm chứng SLA P95."""
         logger.info("=== Đang thực thi RQ3: Bóc tách thành phần kiến trúc và kiểm chứng SLA ===")
-        test_samples = self.samples[:50]
+        test_samples = self._eval_pool_samples[:50]
 
         from database.qdrant_client import QdrantClientWrapper
         from rag.es_retriever import LegalElasticsearchRetriever
@@ -524,21 +567,21 @@ class ScientificBenchmarkRunner:
             w.writerows(rows)
         logger.info("✓ Đã lưu bảng RQ3 tại: %s", csv_file.resolve())
 
-    def evaluate_rq_vlqa_external(self, out_path: Path, top_k_eval: int = 10, n_samples: int = 0):
+    def evaluate_rq_vlqa_external(self, out_path: Path, top_k_eval: int = 10, n_samples: int = 0,
+                                  samples: Optional[List[Dict[str, Any]]] = None, out_prefix: str = "p4_vlqa"):
         """
-        P4 — Đánh giá RA SỐ trên BỘ NGOẠI VLQA (VLSP DRiLL 2025) ở cấp VĂN BẢN (doc_number).
-        Chạy truy xuất THẬT qua kho đã đánh chỉ mục (Qdrant + ES + Graph) theo từng chế độ
-        Ablation; xuất Hit@1/5/10, MRR@10, NDCG@10, MAP@10 và P95 (SLA < 500ms), kèm t-test
-        NDCG@10 (Hybrid+Graph vs Hybrid vs Dense). Chỉ câu có >=1 doc đích trong index mới đo
-        được end-to-end — độ phủ do load_vlqa in ra, tránh thổi phồng/kéo tụt chỉ số mù mờ.
+        P4 — Đánh giá RA SỐ trên BỘ NGOẠI (mặc định VLQA; truyền `samples` để đo bộ khác, vd multihop)
+        ở cấp VĂN BẢN (doc_number). Chạy truy xuất THẬT qua kho đã đánh chỉ mục (Qdrant + ES + Graph)
+        theo từng chế độ Ablation; xuất Hit/MRR/NDCG/MAP@10 và P95 (SLA < 500ms), kèm t-test
+        NDCG@10 (Hybrid+Graph vs Hybrid vs Dense). Gold đa-văn-bản (multihop) chấm qua ground_truth_docs.
         """
-        if not self.vlqa_samples:
-            logger.warning("Bỏ qua P4-VLQA: chưa có vietlawbench_vlqa.jsonl trong %s "
-                           "(chạy: python -m tests._common.datasets.load_vlqa).", self.benchmark_dir)
+        base = self.vlqa_samples if samples is None else samples
+        if not base:
+            logger.warning("Bỏ qua %s: không có mẫu đánh giá trong %s.", out_prefix, self.benchmark_dir)
             return
 
-        samples = self.vlqa_samples if n_samples <= 0 else self.vlqa_samples[:n_samples]
-        logger.info("=== P4-VLQA: %d câu hỏi ngoại, đánh giá cấp văn bản ===", len(samples))
+        samples = base if n_samples <= 0 else base[:n_samples]
+        logger.info("=== %s: %d câu hỏi, đánh giá cấp văn bản ===", out_prefix, len(samples))
 
         from database.qdrant_client import QdrantClientWrapper
         from rag.es_retriever import LegalElasticsearchRetriever
@@ -602,19 +645,26 @@ class ScientificBenchmarkRunner:
         ]
 
         out_path.mkdir(parents=True, exist_ok=True)
-        csv_file = out_path / "p4_vlqa_external_numbers.csv"
+        csv_file = out_path / f"{out_prefix}_external_numbers.csv"
         with open(csv_file, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
-        sig_file = out_path / "p4_vlqa_significance.csv"
+        sig_file = out_path / f"{out_prefix}_significance.csv"
         with open(sig_file, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=["So_Sanh", "p_value_NDCG@10"]); w.writeheader(); w.writerows(sig_rows)
         logger.info("✓ Đã lưu bảng số P4-VLQA: %s | %s", csv_file.resolve(), sig_file.resolve())
 
 
+    def evaluate_graph_multihop(self, out_path: Path, n_samples: int = 0):
+        """4-mode graph ablation trên tập MULTIHOP (câu liên-văn-bản) — nơi graph-expansion
+        có đất thắng: gold = CẢ 2 văn bản (ground_truth_docs), nên tìm được doc thứ 2 qua
+        quan hệ đồ thị sẽ nâng NDCG/MAP. Dùng lại evaluate_rq_vlqa_external với samples khác."""
+        mh = (self.datasets.get("multihop_temporal", []) + self.datasets.get("multihop_reference", []))
+        self.evaluate_rq_vlqa_external(out_path, n_samples=n_samples, samples=mh, out_prefix="p4_multihop")
+
     def evaluate_rq4_groundedness(self, out_path: Path):
         """RQ4: Đánh giá độ trung thực RAG thật với LLM-as-a-Judge."""
         logger.info("=== Đang thực thi RQ4: Đánh giá độ trung thực với LLM-as-a-Judge ===")
-        test_samples = self.samples[:15]
+        test_samples = self._eval_pool_samples[:50]
 
         from database.qdrant_client import QdrantClientWrapper
         from rag.es_retriever import LegalElasticsearchRetriever
@@ -667,7 +717,7 @@ def main():
     parser.add_argument("--output-dir", default=str(BENCHMARK_RESULTS_DIR))
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--checkpoints-dir", default=str(CHECKPOINTS_DIR))
-    parser.add_argument("--rq", choices=["1", "2", "3", "4", "vlqa", "all", "baselines"], default="all")
+    parser.add_argument("--rq", choices=["1", "2", "3", "4", "vlqa", "graphmh", "all", "baselines"], default="all")
     args = parser.parse_args()
 
     if args.rq == "baselines":
@@ -689,6 +739,8 @@ def main():
         runner.evaluate_rq4_groundedness(out_p)
     elif args.rq == "vlqa":
         runner.evaluate_rq_vlqa_external(out_p)
+    elif args.rq == "graphmh":
+        runner.evaluate_graph_multihop(out_p)
     else:
         runner.run_all(out_p)
 

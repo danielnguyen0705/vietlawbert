@@ -374,7 +374,30 @@ class LegalHybridRetriever:
                 must_be_effective=must_be_effective,
             )
             if exp_hits:
-                candidates = self._rrf_fusion(candidates, exp_hits, k=getattr(config, "RRF_K", 60), top_k=60)
+                # weighted-RRF: GIỮ điểm dense+sparse của ứng viên gốc; expansion chỉ CỘNG THÊM
+                # với trọng số w_exp<1 nên không lật được gold (chống query-drift), còn doc được
+                # cả gốc LẪN expansion xác nhận sẽ cộng dồn lên đầu — đó là giá trị thật của graph.
+                # Nguồn: RRF Cormack+ SIGIR'09 (10.1145/1571941.1572114); weighted-RRF Elastic
+                # Search Labs; query-drift Zighelnic & Kurland SIGIR'08.
+                k = getattr(config, "RRF_K", 60)
+                w_exp = float(getattr(config, "GRAPH_EXP_WEIGHT", 0.3))
+                scores: Dict[str, float] = {}
+                by_id: Dict[str, Dict[str, Any]] = {}
+                for c in candidates:
+                    cid = str(c.get("chunk_id") or c.get("id") or "")
+                    if not cid:
+                        continue
+                    scores[cid] = float(c.get("rrf_score", 0.0))
+                    by_id[cid] = c
+                for rank, h in enumerate(exp_hits, start=1):
+                    cid = str(h.get("chunk_id") or h.get("id") or "")
+                    if not cid:
+                        continue
+                    scores[cid] = scores.get(cid, 0.0) + w_exp * (1.0 / (k + rank))
+                    by_id.setdefault(cid, h)
+                for cid, c in by_id.items():
+                    c["rrf_score"] = round(scores[cid], 6)
+                candidates = sorted(by_id.values(), key=lambda x: x["rrf_score"], reverse=True)[:60]
 
         # Rerank bằng text score (cross-encoder nếu có, else RRF)
         if self.reranker is not None:
