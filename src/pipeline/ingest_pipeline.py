@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 from bs4 import BeautifulSoup
 
+import numpy as np
 import torch
 try:
     max_threads = min(4, os.cpu_count() or 2)
@@ -155,12 +156,24 @@ class IngestPipelineWorker:
             logger.info("--no-qdrant: BỎ embed + Qdrant (chỉ nạp ES + Mongo) — không cần GPU.")
             return
         logger.info("Đang nạp mô hình %s trên [%s]...", self.model_name, self.device)
-        self.encoder = SentenceTransformer(self.model_name, device=self.device)
+        st_kwargs: Dict[str, Any] = {}
+        if self.device == "cuda":
+            try:
+                torch.set_float32_matmul_precision("high")
+                _dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                st_kwargs["model_kwargs"] = {"torch_dtype": _dtype}
+                logger.info("Bật suy luận tăng tốc Tensor Core (%s) trên GPU.", _dtype)
+            except Exception:
+                pass
         try:
-            _msq = int(getattr(config, "EMBED_MAX_SEQ", 0))
+            self.encoder = SentenceTransformer(self.model_name, device=self.device, **st_kwargs)
+        except TypeError:
+            self.encoder = SentenceTransformer(self.model_name, device=self.device)
+        try:
+            _msq = int(getattr(config, "EMBED_MAX_SEQ", 512))
             if _msq > 0:
                 self.encoder.max_seq_length = _msq
-            logger.info("Đặt max_seq_length=%d cho encoder (tăng tốc CPU).", self.encoder.max_seq_length)
+            logger.info("Đặt max_seq_length=%d cho encoder (batch_size=%d).", self.encoder.max_seq_length, self.batch_size)
         except Exception:
             pass
 
@@ -349,7 +362,10 @@ class IngestPipelineWorker:
 
                     docs_count += 1
 
-                    if len(chunk_buffer) >= self.batch_size:
+                    # Gom lô lớn (>=1024 chunk) để SentenceTransformer sắp xếp theo độ dài token (giảm padding)
+                    # và giảm ~20x số lượt gọi HTTP sang Elasticsearch/Qdrant.
+                    flush_threshold = max(self.batch_size * 8, 1024)
+                    if len(chunk_buffer) >= flush_threshold:
                         self._flush_chunks_to_storage(chunk_buffer)
                         total_chunks_in_shard += len(chunk_buffer)
                         chunk_buffer.clear()
@@ -391,6 +407,7 @@ class IngestPipelineWorker:
                     show_progress_bar=False,
                     normalize_embeddings=True,
                 )
+            embeddings = np.asarray(embeddings, dtype=np.float32)
 
         qdrant_payloads = []
         for i, chunk in enumerate(chunks):

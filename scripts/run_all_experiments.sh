@@ -37,18 +37,23 @@ _RAM_GB=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null
 if [ "$DEVICE" = "cpu" ] || [ -z "$_VRAM" ]; then
     TRAIN_BATCH="${TRAIN_BATCH:-8}"
     GRAD_ACCUM="${GRAD_ACCUM:-2}"
+    export EMBED_BATCH_SIZE="${EMBED_BATCH_SIZE:-32}"
 elif [ "$_VRAM" -ge 20000 ]; then
     TRAIN_BATCH="${TRAIN_BATCH:-32}"
     GRAD_ACCUM="${GRAD_ACCUM:-1}"
+    export EMBED_BATCH_SIZE="${EMBED_BATCH_SIZE:-192}"
 elif [ "$_VRAM" -ge 12000 ]; then
     # train_mrl đã bật bf16 + sdpa + gradient_checkpointing (max_len=256) -> batch=16 chỉ ăn ~8-10GB VRAM
     # và giữ trọn 31 in-batch negatives/mẫu.
     TRAIN_BATCH="${TRAIN_BATCH:-16}"
     GRAD_ACCUM="${GRAD_ACCUM:-1}"
+    export EMBED_BATCH_SIZE="${EMBED_BATCH_SIZE:-128}"
 else
     TRAIN_BATCH="${TRAIN_BATCH:-8}"
     GRAD_ACCUM="${GRAD_ACCUM:-2}"
+    export EMBED_BATCH_SIZE="${EMBED_BATCH_SIZE:-64}"
 fi
+export EMBED_MAX_SEQ="${EMBED_MAX_SEQ:-512}"
 
 # 2) Độ chính xác theo thế hệ GPU (Ampere/Ada/Blackwell -> bf16; Turing T4 -> fp16 + GradScaler; CPU -> fp32)
 if [ -z "${TRAIN_PRECISION:-}" ]; then
