@@ -28,6 +28,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import (
     VectorParams,
     Distance,
+    HnswConfigDiff,
     PointStruct,
     Filter,
     FieldCondition,
@@ -72,11 +73,15 @@ class QdrantClientWrapper:
 
         existing = [c.name for c in self.client.get_collections().collections]
         if col_name not in existing:
+            # Bật on_disk (mmap SSD NVMe) cho vector float32, HNSW và payload: giữ nguyên 100% độ chính xác
+            # (0,0000 lệch điểm) nhưng giảm RAM Qdrant cho ~6,75M chunk từ ~13 GB xuống ~2–3 GB.
             self.client.create_collection(
                 collection_name=col_name,
-                vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+                vectors_config=VectorParams(size=dim, distance=Distance.COSINE, on_disk=True),
+                hnsw_config=HnswConfigDiff(on_disk=True),
+                on_disk_payload=True,
             )
-            logger.info("Đã tạo mới Collection [%s] (dim=%d).", col_name, dim)
+            logger.info("Đã tạo mới Collection [%s] (dim=%d, on_disk=True).", col_name, dim)
         else:
             logger.info("Collection [%s] đã tồn tại và sẵn sàng.", col_name)
 

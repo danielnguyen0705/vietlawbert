@@ -62,7 +62,7 @@ htmlcov/
 Thumbs.db
 
 CLAUDE.md
-
+AGENTS.md
 # Interaction & feedback runtime logs (du lieu sinh khi chay demo, khong commit)
 flagging/*.jsonl
 VLQA/

@@ -52,7 +52,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1536M
+          memory: ${MONGO_MEM_LIMIT:-2048M}
     networks:
       - vietlaw_net
 
@@ -75,7 +75,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2048M
+          memory: ${QDRANT_MEM_LIMIT:-6144M}
     networks:
       - vietlaw_net
 
@@ -87,7 +87,7 @@ services:
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
-      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+      - "ES_JAVA_OPTS=-Xms${ES_HEAP:-1g} -Xmx${ES_HEAP:-1g}"
     healthcheck:
       test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
       interval: 15s
@@ -105,7 +105,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2048M
+          memory: ${ES_MEM_LIMIT:-3072M}
     networks:
       - vietlaw_net
 
@@ -122,9 +122,9 @@ services:
       - NEO4J_PLUGINS=["apoc"]
       - NEO4J_dbms_security_procedures_unrestricted=apoc.*
       - NEO4J_dbms_security_procedures_allowlist=apoc.*
-      - NEO4J_server_memory_heap_initial__size=512m
-      - NEO4J_server_memory_heap_max__size=1024m
-      - NEO4J_server_memory_pagecache_size=512m
+      - NEO4J_server_memory_heap_initial__size=${NEO4J_HEAP_INIT:-1024m}
+      - NEO4J_server_memory_heap_max__size=${NEO4J_HEAP_MAX:-2048m}
+      - NEO4J_server_memory_pagecache_size=${NEO4J_PAGECACHE:-1024m}
     volumes:
       - neo4j_data:/data:z
     ulimits:
@@ -134,7 +134,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2048M
+          memory: ${NEO4J_MEM_LIMIT:-4096M}
     networks:
       - vietlaw_net
 
@@ -150,7 +150,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: ${REDIS_MEM_LIMIT:-512M}
     networks:
       - vietlaw_net
 

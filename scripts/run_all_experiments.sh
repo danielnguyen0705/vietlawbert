@@ -24,19 +24,90 @@ else
     DEVICE="cpu"
 fi
 
-# Batch train theo VRAM: GPU <20GB (vd RTX 5080 16GB) -> 16 tránh OOM bge-m3; else 32. Override: TRAIN_BATCH=...
-if [ -z "${TRAIN_BATCH:-}" ]; then
-    _VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9')
-    if [ -n "$_VRAM" ] && [ "$_VRAM" -lt 20000 ]; then TRAIN_BATCH=16; else TRAIN_BATCH=32; fi
-fi
-echo "    [cfg] VRAM=${_VRAM:-?}MB -> TRAIN_BATCH=$TRAIN_BATCH"
+# ==============================================================================
+# TỰ ĐỘNG ĐIỀU CHỈNH THEO PHẦN CỨNG THỰC TẾ (GPU VRAM · RAM HỆ THỐNG · CPU CORES)
+# Phù hợp mọi cấu hình Cloud thuê (T4 16GB, RTX 5060 Ti 16GB/28GB RAM, 4090 24GB,
+# A100 40/80GB) hoặc máy local CPU; mọi biến đều có thể ghi đè qua môi trường.
+# ==============================================================================
+_VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9')
+_CPUS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+_RAM_GB=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 16)
 
-# BỔ SUNG: Giới hạn CPU luồng để không chiếm dụng hết 64 nhân EPYC
-export OMP_NUM_THREADS=8
-export MKL_NUM_THREADS=8
-export OPENBLAS_NUM_THREADS=8
-export VECLIB_MAXIMUM_THREADS=8
-export NUMEXPR_NUM_THREADS=8
+# 1) Batch train & gradient accumulation theo VRAM (giữ effective batch = 16 trên 8-16GB và 32 trên >=20GB)
+if [ "$DEVICE" = "cpu" ] || [ -z "$_VRAM" ]; then
+    TRAIN_BATCH="${TRAIN_BATCH:-8}"
+    GRAD_ACCUM="${GRAD_ACCUM:-2}"
+elif [ "$_VRAM" -ge 20000 ]; then
+    TRAIN_BATCH="${TRAIN_BATCH:-32}"
+    GRAD_ACCUM="${GRAD_ACCUM:-1}"
+elif [ "$_VRAM" -ge 12000 ]; then
+    # train_mrl đã bật bf16 + sdpa + gradient_checkpointing (max_len=256) -> batch=16 chỉ ăn ~8-10GB VRAM
+    # và giữ trọn 31 in-batch negatives/mẫu.
+    TRAIN_BATCH="${TRAIN_BATCH:-16}"
+    GRAD_ACCUM="${GRAD_ACCUM:-1}"
+else
+    TRAIN_BATCH="${TRAIN_BATCH:-8}"
+    GRAD_ACCUM="${GRAD_ACCUM:-2}"
+fi
+
+# 2) Độ chính xác theo thế hệ GPU (Ampere/Ada/Blackwell -> bf16; Turing T4 -> fp16 + GradScaler; CPU -> fp32)
+if [ -z "${TRAIN_PRECISION:-}" ]; then
+    if [ "$DEVICE" = "cuda" ] && python3 -c "import torch; exit(0 if torch.cuda.is_bf16_supported() else 1)" 2>/dev/null; then
+        TRAIN_PRECISION="bf16"
+    elif [ "$DEVICE" = "cuda" ]; then
+        TRAIN_PRECISION="fp16"
+    else
+        TRAIN_PRECISION="fp32"
+    fi
+fi
+
+# 3) Phân bổ trần RAM Docker (docker-compose.yml) & số DataLoader workers theo RAM hệ thống
+if [ "$_RAM_GB" -ge 44 ]; then
+    export MONGO_MEM_LIMIT="${MONGO_MEM_LIMIT:-4096M}"
+    export QDRANT_MEM_LIMIT="${QDRANT_MEM_LIMIT:-12288M}"
+    export ES_MEM_LIMIT="${ES_MEM_LIMIT:-6144M}"
+    export ES_HEAP="${ES_HEAP:-3g}"
+    export NEO4J_MEM_LIMIT="${NEO4J_MEM_LIMIT:-8192M}"
+    export NEO4J_HEAP_INIT="${NEO4J_HEAP_INIT:-2048m}"
+    export NEO4J_HEAP_MAX="${NEO4J_HEAP_MAX:-4096m}"
+    export NEO4J_PAGECACHE="${NEO4J_PAGECACHE:-2048m}"
+    NUM_WORKERS="${NUM_WORKERS:-6}"
+elif [ "$_RAM_GB" -ge 22 ]; then
+    # Cấu hình tiêu chuẩn cho máy 24-32GB RAM (vd: RTX 5060 Ti 16GB / 28GB RAM / NVMe)
+    export MONGO_MEM_LIMIT="${MONGO_MEM_LIMIT:-2048M}"
+    export QDRANT_MEM_LIMIT="${QDRANT_MEM_LIMIT:-6144M}"
+    export ES_MEM_LIMIT="${ES_MEM_LIMIT:-3072M}"
+    export ES_HEAP="${ES_HEAP:-1536m}"
+    export NEO4J_MEM_LIMIT="${NEO4J_MEM_LIMIT:-4096M}"
+    export NEO4J_HEAP_INIT="${NEO4J_HEAP_INIT:-1024m}"
+    export NEO4J_HEAP_MAX="${NEO4J_HEAP_MAX:-2048m}"
+    export NEO4J_PAGECACHE="${NEO4J_PAGECACHE:-1024m}"
+    NUM_WORKERS="${NUM_WORKERS:-4}"
+else
+    export MONGO_MEM_LIMIT="${MONGO_MEM_LIMIT:-1536M}"
+    export QDRANT_MEM_LIMIT="${QDRANT_MEM_LIMIT:-3072M}"
+    export ES_MEM_LIMIT="${ES_MEM_LIMIT:-2048M}"
+    export ES_HEAP="${ES_HEAP:-1g}"
+    export NEO4J_MEM_LIMIT="${NEO4J_MEM_LIMIT:-2560M}"
+    export NEO4J_HEAP_INIT="${NEO4J_HEAP_INIT:-512m}"
+    export NEO4J_HEAP_MAX="${NEO4J_HEAP_MAX:-1024m}"
+    export NEO4J_PAGECACHE="${NEO4J_PAGECACHE:-512m}"
+    NUM_WORKERS="${NUM_WORKERS:-2}"
+fi
+
+# 4) Số luồng BLAS/OMP tự động: 1 nửa số nhân, kẹp gọn trong [2, 16] để không nghẽn hệ thống
+_THREADS=$(( _CPUS / 2 ))
+[ "$_THREADS" -lt 2 ] && _THREADS=2
+[ "$_THREADS" -gt 16 ] && _THREADS=16
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$_THREADS}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$_THREADS}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$_THREADS}"
+export VECLIB_MAXIMUM_THREADS="${VECLIB_MAXIMUM_THREADS:-$_THREADS}"
+export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-$_THREADS}"
+
+echo "    [auto-cfg] GPU_VRAM=${_VRAM:-0}MB | RAM=${_RAM_GB}GB | CPUs=${_CPUS} (threads=${OMP_NUM_THREADS})"
+echo "    [auto-cfg] TRAIN_BATCH=${TRAIN_BATCH} x GRAD_ACCUM=${GRAD_ACCUM} | precision=${TRAIN_PRECISION} | workers=${NUM_WORKERS}"
+echo "    [auto-cfg] Docker RAM -> Qdrant=${QDRANT_MEM_LIMIT} (on_disk) | Neo4j=${NEO4J_MEM_LIMIT} (heap=${NEO4J_HEAP_MAX}) | ES=${ES_MEM_LIMIT} (heap=${ES_HEAP}) | Mongo=${MONGO_MEM_LIMIT}"
 
 # Tắt telemetry deepeval — plugin pytest của nó init sentry_sdk với option đã bị gỡ → crash pytest (gate).
 export DEEPEVAL_TELEMETRY_OPT_OUT=YES
@@ -201,11 +272,11 @@ for MODEL_ID in "${MODELS[@]}"; do
           --output-dir "$CKPT_PATH" \
           --epochs 3 \
           --batch-size "$TRAIN_BATCH" \
-          --gradient-accumulation-steps 1 \
+          --gradient-accumulation-steps "$GRAD_ACCUM" \
           --freeze-layers 0 \
           --lr 2e-5 \
-          --precision bf16 \
-          --num-workers 4 > "$MODEL_LOG" 2>&1; then
+          --precision "$TRAIN_PRECISION" \
+          --num-workers "$NUM_WORKERS" > "$MODEL_LOG" 2>&1; then
           echo "    ✓ Huấn luyện thành công: $CKPT_PATH"
           SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
       else
@@ -267,8 +338,8 @@ TRIP_BM25="outputs/artifacts/triplets/triplets_bm25.parquet"
 train_variant() {  # $1=output-dir  $2=train-parquet  $3=extra-flags
     if [ ! -f "$1/best_model/vietlawbert_mrl.pt" ] && [ ! -f "$1/vietlawbert_mrl.pt" ]; then
         python3 -u -m training.train_mrl --model-name "BAAI/bge-m3" --train-parquet "$2" \
-            --output-dir "$1" --epochs 3 --batch-size "$TRAIN_BATCH" --gradient-accumulation-steps 1 \
-            --freeze-layers 0 --lr 2e-5 --precision bf16 --num-workers 4 $3 \
+            --output-dir "$1" --epochs 3 --batch-size "$TRAIN_BATCH" --gradient-accumulation-steps "$GRAD_ACCUM" \
+            --freeze-layers 0 --lr 2e-5 --precision "$TRAIN_PRECISION" --num-workers "$NUM_WORKERS" $3 \
             > "${LOG_DIR}/$(basename "$1").log" 2>&1 \
             && echo "    ✓ xong biến thể: $1" || { echo "    ✗ lỗi biến thể $1 (xem log)."; return 0; }
     else

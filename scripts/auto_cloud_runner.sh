@@ -145,8 +145,22 @@ ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} bash -c "'
   tmux kill-session -t master_exp 2>/dev/null || true
   mkdir -p outputs/logs/experiments
 
-  # Chạy nhân 0-15, GPU 0. PHẢI escape \" vì lệnh tmux nằm trong chuỗi bash -c của ssh (dấu \" thô làm vỡ chuỗi).
-  tmux new-session -d -s master_exp \"taskset -c 0-15 ./scripts/run_all_experiments.sh cuda > outputs/logs/experiments/master_orchestrator.log 2>&1 && touch MASTER_DONE.flag || touch MASTER_FAILED.flag\"
+  # Tạo swapfile đệm 16GB trên SSD nếu máy <36GB RAM và chưa có swap (chống OOM trên máy 24-28GB RAM).
+  RAM_GB=\$(awk '/MemTotal/ {printf \"%d\", \$2/1024/1024}' /proc/meminfo 2>/dev/null || echo 64)
+  SWAP_MB=\$(awk '/SwapTotal/ {printf \"%d\", \$2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+  FREE_GB=\$(df -BG / | awk 'NR==2 {gsub(\"G\",\"\",\$4); print \$4}' 2>/dev/null || echo 0)
+  if [ \"\$RAM_GB\" -lt 36 ] && [ \"\$SWAP_MB\" -lt 4096 ] && [ \"\$FREE_GB\" -ge 40 ]; then
+    echo \"    [swap] RAM=\${RAM_GB}GB (<36GB) & ổ trống \${FREE_GB}GB -> tạo swapfile 16GB chống OOM...\"
+    (fallocate -l 16G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none) \
+      && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile \
+      && echo \"    ✓ Đã bật swap 16GB\" || echo \"    [!] Không bật được swap (có thể do container không có quyền CAP_SYS_ADMIN) — bỏ qua an toàn.\"
+  fi
+
+  # Tự tính dải nhân CPU an toàn (không lỗi taskset trên máy <16 nhân, tối đa 16 nhân để không chiếm hết máy chủ dùng chung).
+  MAX_CPU=\$(( \$(nproc 2>/dev/null || echo 4) - 1 ))
+  [ \"\$MAX_CPU\" -lt 0 ] && MAX_CPU=0
+  [ \"\$MAX_CPU\" -gt 15 ] && MAX_CPU=15
+  tmux new-session -d -s master_exp \"taskset -c 0-\${MAX_CPU} ./scripts/run_all_experiments.sh cuda > outputs/logs/experiments/master_orchestrator.log 2>&1 && touch MASTER_DONE.flag || touch MASTER_FAILED.flag\"
 '"
 
 # 4. GIÁM SÁT TIẾN TRÌNH THỰC THI THỜI GIAN THỰC
