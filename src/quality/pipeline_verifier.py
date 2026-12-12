@@ -1,7 +1,11 @@
 """
-pipeline_verifier.py - Bộ đối soát toàn vẹn dòng dữ liệu lớn (Quad-Store Lineage Verifier).
-Xác thực tính toàn vẹn 1:1 giữa: Canonical Shards == Neo4j HIN == Qdrant Vector == Elasticsearch Index.
-Tối ưu hóa bộ nhớ O(1) và loại bỏ hoàn toàn việc đọc trùng tệp cách ly/quarantine.
+Bộ đối soát toàn vẹn dữ liệu đầu cuối giữa 4 kho lưu trữ (Quad-Store Lineage Verifier).
+
+Vai trò trong kiến trúc:
+- Thu thập tập mã văn bản (`doc_id`) và phân đoạn (`chunk_id`) từ các shard chính thức
+  (bỏ qua tệp cách ly/quarantine), đối chiếu chéo với Neo4j HIN, Qdrant và Elasticsearch.
+- Xuất báo cáo JSON nguyên tử chỉ rõ số lượng thiếu/thừa giữa từng cặp kho trước khi
+  bước vào giai đoạn huấn luyện hoặc đánh giá thực nghiệm.
 """
 
 from __future__ import annotations
@@ -57,7 +61,7 @@ def collect_neo4j_ids() -> Tuple[Set[str], Set[str]]:
     """Thu thập toàn bộ doc_id và chunk_id từ cơ sở dữ liệu đồ thị Neo4j."""
     uri = getattr(config, "NEO4J_URI", "bolt://localhost:7687")
     user = getattr(config, "NEO4J_USER", "neo4j")
-    pwd = getattr(config, "NEO4J_PASSWORD", "vietlawbert2026")
+    pwd = getattr(config, "NEO4J_PASSWORD", "")
 
     driver = GraphDatabase.driver(uri, auth=(user, pwd), connection_acquisition_timeout=15.0)
     doc_ids = set()

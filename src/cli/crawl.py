@@ -1,5 +1,9 @@
 """
-crawl.py - CLI điều phối toàn bộ chiến dịch cào dữ liệu văn bản pháp luật phân đoạn theo Shard.
+Lệnh CLI khởi chạy chiến dịch thu thập văn bản quy phạm pháp luật theo từng shard.
+
+Vai trò trong kiến trúc:
+- Khởi tạo môi trường về thư mục gốc repo (nơi chứa `scrapy.cfg`) rồi ủy quyền
+  trực tiếp cho `crawler.shard_runner.main`.
 """
 
 from __future__ import annotations

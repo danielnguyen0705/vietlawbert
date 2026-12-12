@@ -1,23 +1,26 @@
 """
-consume_raw.py - CLI nạp bản kê khai tài liệu pháp lý và quan hệ HIN vào Neo4j (Pha 3).
-Đọc trực tiếp từ RAW_SHARDS_DIR (.jsonl.gz), bóc tách cây phân cấp và tạo dựng 22 quan hệ pháp lý.
+Lệnh CLI nạp văn bản pháp lý và mạng thông tin dị thể (HIN) vào Neo4j (Pha 3).
+
+Vai trò trong kiến trúc:
+- Đọc shard `.jsonl.gz` từ `RAW_SHARDS_DIR` (hoặc tệp chỉ định qua `--path`),
+  ủy quyền cho `database.build_hin_graph.run_build_hin` dựng cây 3 tầng
+  (`LawDocument -> Article -> Chunk`) cùng 22 quan hệ liên văn bản.
 """
 
 from __future__ import annotations
 
 import sys
 import argparse
-import logging
-from configs.logging_config import get_subsystem_logger
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+SRC_DIR = Path(__file__).resolve().parent.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 from cli import bootstrap_cli_env
 bootstrap_cli_env()
 
+from configs.logging_config import get_subsystem_logger
 from configs.paths import RAW_SHARDS_DIR
 from configs.config import config
 from database.build_hin_graph import run_build_hin

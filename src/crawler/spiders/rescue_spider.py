@@ -1,6 +1,11 @@
 """
-rescue_spider.py - Con nhện chuyên trách cứu hộ và tái xử lý văn bản lỗi/quarantine.
-Kế thừa toàn bộ động cơ phân tích của LawSpider, tích hợp cơ chế cập nhật thất bại nguyên tử.
+Con nhện chuyên trách cứu hộ và tái thu thập các văn bản bị lỗi hoặc cách ly.
+
+Vai trò trong kiến trúc:
+- Kế thừa toàn bộ bộ phân tích của `LawSpider`, đọc danh sách văn bản lỗi từ tệp
+  `crawl_failures.jsonl` hoặc danh sách mã chỉ định qua `-a doc_ids=...`.
+- Bảo vệ an toàn danh sách lỗi: khi chạy cứu hộ đích danh bằng `doc_ids`, tuyệt đối không
+  ghi đè hay xóa `crawl_failures.jsonl`; khi chạy theo tệp lỗi, cập nhật nguyên tử bằng tệp tạm.
 """
 
 from __future__ import annotations
@@ -115,6 +120,10 @@ class RescueSpider(LawSpider):
         # Cập nhật thống kê crawler_status.json từ lớp cha
         super().spider_closed(spider)
 
+        # Khi chạy cứu hộ đích danh bằng `-a doc_ids=...`, tuyệt đối không ghi đè hay xóa tệp `crawl_failures.jsonl`.
+        if getattr(self, "cli_doc_ids", None):
+            return
+
         if not self.rescue_source_file.exists() and not self.pending_rescue_records:
             return
 
@@ -124,7 +133,7 @@ class RescueSpider(LawSpider):
         ]
 
         if remaining_failures:
-            temp_file = self.rescue_source_file.with_name(f"{self.rescue_source_file.name}.tmp")
+            temp_file = self.rescue_source_file.with_name(f"{self.rescue_source_file.name}.{os.getpid()}.tmp")
             with open(temp_file, 'w', encoding='utf-8') as f:
                 for item in remaining_failures:
                     f.write(json.dumps(item, ensure_ascii=False) + '\n')

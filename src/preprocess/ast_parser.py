@@ -1,7 +1,12 @@
 """
-ast_parser.py - Bộ phân tích cú pháp phân cấp pháp lý lai (Hybrid Legal AST Parser).
-Bóc tách toàn diện: Phần -> Chương -> Mục -> Điều (hỗ trợ Điều 15a, 28b) -> Khoản -> Điểm.
-Xuất đầy đủ định danh article_id chuẩn hóa phục vụ liên kết Heterogeneous Information Network (HIN).
+Bộ phân tích cú pháp phân cấp pháp lý lai (Hybrid Legal AST Parser) cho văn bản Việt Nam.
+
+Vai trò trong kiến trúc:
+- Phân rã văn bản quy phạm pháp luật thành các phân đoạn (chunk) giàu ngữ cảnh theo
+  cây phân cấp: `Phần -> Chương -> Mục -> Tiểu mục -> Điều (kể cả Điều 15a, 28b) -> Khoản`,
+  đồng thời hỗ trợ tách khối văn bản đính kèm (`Quy chế`, `Quy định` ban hành kèm theo).
+- Gắn mã định danh nhất quán (`chunk_id`, `article_id`, `chapter_id`, `hierarchy_path`)
+  làm khóa chung giữa Qdrant, Elasticsearch và đồ thị Neo4j HIN.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ class LegalHierarchyTracker:
         self.current_chapter: str = ""
         self.current_chapter_id: str = ""   # P3: định danh chương first-class (doc/chương/điều/khoản)
         self.current_section: str = ""
+        self.current_subsection: str = ""
         self.current_article: str = ""
         self.current_article_title: str = ""
         self.block_tag: str = ""   # namespace khối phụ lục (Quy chế/Quy định ban hành kèm) chống va chạm số Điều
@@ -31,6 +37,7 @@ class LegalHierarchyTracker:
         self.current_chapter = ""
         self.current_chapter_id = ""
         self.current_section = ""
+        self.current_subsection = ""
         self.current_article = ""
         self.current_article_title = ""
 
@@ -38,11 +45,18 @@ class LegalHierarchyTracker:
         self.current_chapter = chapter_name
         self.current_chapter_id = chapter_id
         self.current_section = ""
+        self.current_subsection = ""
         self.current_article = ""
         self.current_article_title = ""
 
     def reset_section(self, section_name: str):
         self.current_section = section_name
+        self.current_subsection = ""
+        self.current_article = ""
+        self.current_article_title = ""
+
+    def reset_subsection(self, subsection_name: str):
+        self.current_subsection = subsection_name
         self.current_article = ""
         self.current_article_title = ""
 
@@ -54,6 +68,8 @@ class LegalHierarchyTracker:
             nodes.append(self.current_chapter)
         if self.current_section:
             nodes.append(self.current_section)
+        if self.current_subsection:
+            nodes.append(self.current_subsection)
         if self.current_article:
             art_str = f"Điều {self.current_article}"
             if self.current_article_title:
@@ -76,12 +92,27 @@ class LegalHierarchyTracker:
 
 class HybridASTParser:
     def __init__(self):
-        # Nhận cả 'Phần I', 'Phần 1' LẪN 'Phần thứ nhất/hai/...' (Bộ luật Dân sự/Hình sự dùng dạng thứ-tự chữ)
-        self.re_part = re.compile(r'^(?:PHẦN|Phần)\s+(thứ\s+[^\s:.]+|[IVXLCDM\d]+)[\.:\s]*(.*)$', re.MULTILINE)
-        self.re_chapter = re.compile(r'^(?:CHƯƠNG|Chương)\s+([IVXLCDM\d]+)[\.:\s]*(.*)$', re.MULTILINE)
-        self.re_section = re.compile(r'^(?:MỤC|Mục)\s+(\d+)[\.:\s]*(.*)$', re.MULTILINE)
-        # Hỗ trợ cả số nguyên lẫn số kèm chữ cái (Điều 15a, Điều 28b)
-        self.re_article = re.compile(r'^(?:ĐIỀU|Điều)\s+(\d+[a-zA-Z]?)[\.:\s]*(.*)$', re.MULTILINE)
+        # Nhận cả 'Phần I', 'Phần 1' LẪN 'Phần thứ nhất/hai/...'; buộc lookahead dấu ngăn sau số La Mã
+        # để tránh 'Phần Mở đầu' bắt chữ 'M', 'Chương Danh mục' bắt chữ 'D', 'Chương Việc...' bắt 'V'.
+        self.re_part = re.compile(r'^(?:PHẦN|Phần)\s+(thứ\s+[^\s:.]+|[IVXLCDM\d]+)(?=[\s.:]|$)[\.:\s]*(.*)$', re.MULTILINE)
+        self.re_chapter = re.compile(r'^(?:CHƯƠNG|Chương)\s+([IVXLCDM\d]+)(?=[\s.:]|$)[\.:\s]*(.*)$', re.MULTILINE)
+        self.re_section = re.compile(r'^(?:MỤC|Mục)\s+(\d+)(?=[\s.:]|$)[\.:\s]*(.*)$', re.MULTILINE)
+        # Tiểu mục: cấp giữa Mục và Điều (Bộ luật Dân sự/Hình sự dùng). 'Tiểu mục' không khớp '^Mục'
+        # nên không đụng re_section; vẫn kiểm tra trước re_section trong vòng lặp cho rõ ý.
+        self.re_subsection = re.compile(r'^(?:TIỂU MỤC|Tiểu mục)\s+(\d+)(?=[\s.:]|$)[\.:\s]*(.*)$', re.MULTILINE)
+        # Hỗ trợ cả số nguyên lẫn số kèm chữ cái (Điều 15a, Điều 28b), kể cả dạng không dấu chấm
+        # 'Điều 6 Phân loại rủi ro' (bắt buộc chữ cái HOA mở đầu tiêu đề, loại trừ câu dẫn 'Điều 5 Luật...').
+        _UPPER_VI = "A-ZÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴĐ"
+        self.re_article = re.compile(
+            rf'^(?:ĐIỀU|Điều)\s+(\d+[a-zA-ZđĐ]?)'
+            rf'(?:(?:[.:]\s*|\s+(?!(?:Luật|Bộ\s+luật|Nghị\s+định|Thông\s+tư|Quyết\s+định|Nghị\s+quyết|Pháp\s+lệnh)\b)(?=[{_UPPER_VI}]))(.*)|\s*$)',
+            re.MULTILINE,
+        )
+        # Dòng ĐỊNH NGHĨA footnote của VBHN hợp nhất ("3 Khoản này được sửa đổi…") → bộ số footnote.
+        self.re_footnote_def = re.compile(
+            r'^\s*(\d{1,3})\s+(?:Điều|Khoản|Điểm|Cụm từ|Chương|Mục|Tên|Phụ lục).{0,60}?'
+            r'(?:được\s+(?:sửa đổi|bổ sung|bãi bỏ|thay thế|hủy bỏ|huỷ bỏ|ban hành)|bị\s+(?:bãi bỏ|thay thế|hủy bỏ))',
+            re.IGNORECASE)
         self.re_clause = re.compile(r'^(?:[*_]{0,2})(\d+)[\.\)\/][\s\xa0]+(.*)$')
         self.re_point = re.compile(r'^(?:[*_]{0,2})([a-zđ])[\.\)\/][\s\xa0]+(.*)$', re.IGNORECASE)
         # Khối phụ lục đính kèm (Quyết định 'ban hành kèm theo' QUY CHẾ/QUY ĐỊNH…) — có hệ Điều RIÊNG.
@@ -92,17 +123,24 @@ class HybridASTParser:
             r'(?!\s+(?:CHUNG|CỤ\s+THỂ|CHI\s+TIẾT|CHUYÊN))')
 
     # Ranh giới cấu trúc để khôi phục văn bản bị mất ký tự xuống dòng (HTML phẳng 1 dòng).
-    _RE_FLAT_BOUNDARY = re.compile(r"(?=(?:ĐIỀU|Điều|CHƯƠNG|Chương|MỤC|Mục|PHẦN|Phần)\s+(?:thứ\s+|[IVXLCDM\d]))")
+    _RE_FLAT_BOUNDARY = re.compile(
+        r"(?=(?:Tiểu\s+[Mm]ục\s+\d|"
+        r"(?<![Tt]iểu )(?:ĐIỀU|Điều|CHƯƠNG|Chương|MỤC|Mục|PHẦN|Phần)\s+(?:thứ\s+|[IVXLCDM\d])))"
+    )
     # P5: prefix rác 'Document Content' do crawler chèn ở ĐẦU văn bản (~19% bản ghi VALID).
     _RE_DOC_PREFIX = re.compile(r"\A\s*Document Content\s*\n?")
+    # Khôi phục tiêu đề bị tách xuống dòng do thẻ <span> rời của HTML VBPL 2025-2026 (vd 'Điều\n1.' -> 'Điều 1.').
+    _RE_SPLIT_HEADING_SPAN = re.compile(
+        r"(?m)^\s*((?:ĐIỀU|Điều|CHƯƠNG|Chương|MỤC|Mục|PHẦN|Phần|TIỂU\s*MỤC|Tiểu\s*mục))\s*\n+\s*"
+        r"((?:thứ\s+[^\s:.]+|\d+[a-zA-ZđĐ]?|[IVXLCDM]+)(?:[.:]|\s|$))"
+    )
 
     def _normalize_text(self, text: str) -> str:
-        """P5: chuẩn hóa tối thiểu trước khi parse — KHÔNG ghép-từ (data HTML sạch không có
-        lỗi 'Qu y đị nh'; chỉ OCR mới có, pipeline khác). NFKC gộp NBSP(\\xa0)→space + chuẩn
-        bề rộng ký tự; cắt prefix 'Document Content'; gộp chuỗi space NGANG, GIỮ '\\n' cho
-        parser dòng-cơ-sở."""
+        """P5: chuẩn hóa tối thiểu trước khi parse — NFKC gộp NBSP(\\xa0)→space, cắt prefix
+        'Document Content', ghép lại nhãn 'Điều\\n1.' bị tách span, gộp space ngang và giữ '\\n'."""
         text = unicodedata.normalize("NFKC", text)
         text = self._RE_DOC_PREFIX.sub("", text)
+        text = self._RE_SPLIT_HEADING_SPAN.sub(r"\1 \2", text)
         text = re.sub(r"[^\S\n]{2,}", " ", text)
         return text
 
@@ -118,6 +156,23 @@ class HybridASTParser:
         if not flat:
             return text
         return self._RE_FLAT_BOUNDARY.sub("\n", text)
+
+    def _resolve_art_num(self, raw: str, prev, fset):
+        """Khôi phục số Điều bị dán footnote hợp nhất (Hiến pháp: 91->9, 1104->110).
+        CHỈ sửa khi: văn bản có dòng định nghĩa footnote (fset khác rỗng), đuôi bị bỏ nằm trong
+        fset, và phần còn lại == prev+1 (nối đúng dãy Điều). Bảo thủ: chỉ rút ngắn, không nới số
+        -> luật sửa đổi (fset rỗng, trích số Điều đích lộn xộn) KHÔNG bị đụng."""
+        is_num = raw.isdigit()
+        if prev is None:
+            return raw, (int(raw) if is_num else None)
+        if not is_num:
+            return raw, prev
+        n = int(raw); exp = prev + 1
+        if n != exp and fset:
+            for k in (1, 2):
+                if len(raw) > k and raw[-k:] in fset and raw[:-k].isdigit() and int(raw[:-k]) == exp:
+                    return raw[:-k], exp
+        return raw, n
 
     def parse_document(self, text: str, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not text or not text.strip():
@@ -139,6 +194,7 @@ class HybridASTParser:
         )
 
         lines = [line.strip() for line in text.splitlines() if line.strip()]
+        footnote_set = {m.group(1) for m in (self.re_footnote_def.match(l) for l in lines) if m}
         tracker = LegalHierarchyTracker()
         chunks: List[Dict[str, Any]] = []
 
@@ -146,6 +202,7 @@ class HybridASTParser:
         current_art_num: Optional[str] = None
         block_counter = 0
         seen_article = False
+        prev_art = None   # số Điều liền trước (để khôi phục số bị dán footnote)
 
         def flush_article_buffer():
             nonlocal current_article_lines, current_art_num
@@ -163,6 +220,7 @@ class HybridASTParser:
             if seen_article and self.re_attached.match(line):
                 flush_article_buffer()
                 current_art_num = None            # reset: không phát lại số Điều cũ của thân dưới namespace
+                prev_art = None                   # phụ lục đính kèm = hệ Điều riêng -> reset dãy khôi phục
                 block_counter += 1
                 tracker.reset_part("")
                 tracker.block_tag = f"b{block_counter}"
@@ -181,10 +239,19 @@ class HybridASTParser:
                 flush_article_buffer()
                 current_art_num = None   # ranh giới Chương ĐÓNG điều trước (sửa lỗi 'art_4 nhưng nội dung Điều 5')
                 chap_title = m_chap.group(2).strip()
+                _blk_ch = f"_{tracker.block_tag}" if getattr(tracker, "block_tag", "") else ""
                 tracker.reset_chapter(
                     f"Chương {m_chap.group(1)}" + (f" - {chap_title}" if chap_title else ""),
-                    chapter_id=f"{doc_id}_ch_{m_chap.group(1)}",
+                    chapter_id=f"{doc_id}{_blk_ch}_ch_{m_chap.group(1)}",
                 )
+                continue
+
+            m_subsec = self.re_subsection.match(line)
+            if m_subsec:
+                flush_article_buffer()
+                current_art_num = None   # ranh giới Tiểu mục ĐÓNG điều trước
+                subsec_title = m_subsec.group(2).strip()
+                tracker.reset_subsection(f"Tiểu mục {m_subsec.group(1)}" + (f" - {subsec_title}" if subsec_title else ""))
                 continue
 
             m_sec = self.re_section.match(line)
@@ -198,10 +265,10 @@ class HybridASTParser:
             m_art = self.re_article.match(line)
             if m_art:
                 flush_article_buffer()
-                current_art_num = m_art.group(1)
+                current_art_num, prev_art = self._resolve_art_num(m_art.group(1), prev_art, footnote_set)
                 seen_article = True
                 tracker.current_article = current_art_num
-                tracker.current_article_title = m_art.group(2).strip()
+                tracker.current_article_title = (m_art.group(2) or "").strip()
                 current_article_lines.append(line)
                 continue
 
@@ -289,7 +356,12 @@ class HybridASTParser:
         if not clauses:
             # Chốt chặn node CỤT: nếu bỏ nhãn 'Điều N.' mà phần thực < 10 ký tự (vd chỉ 'Điều 1.'),
             # KHÔNG phát node rỗng (tránh chunk vô nghĩa làm nhiễu embedding & rớt gate Tier-1).
-            body_only = re.sub(r"^\s*Điều\s+\d+[a-zA-Z]?\s*[\.:]?\s*", "", art_body.strip()).strip()
+            body_only = re.sub(
+                r"^\s*Điều\s+\d+[a-zA-ZđĐ]?\s*[\.:]?\s*",
+                "",
+                art_body.strip(),
+                flags=re.IGNORECASE,
+            ).strip()
             if len(body_only) < 10:
                 logger.debug("Bỏ node điều rỗng (chỉ nhãn/tiêu đề): %s Điều %s", doc_id, art_num)
                 return sub_chunks   # [] — không phát

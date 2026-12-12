@@ -337,19 +337,20 @@ def audit_databases(
                 source_doc_ids.add(doc_id)
 
             text = str(row.get("content") or "").strip()
+            body_text = text.split("[CONTENT]", 1)[1].strip() if "[CONTENT]" in text else text
             h_path = str(row.get("hierarchy_path") or "")
 
-            hierarchy_mismatches += bool(ARTICLE_HEADING.match(text) and "điều" not in h_path.lower())
-            boilerplate_chunks += bool(BOILERPLATE.search(text))
-            empty_chunks += len(text) == 0
-            oversized_chunks += len(text) > max_chunk_chars
+            hierarchy_mismatches += bool(ARTICLE_HEADING.match(body_text) and "điều" not in h_path.lower())
+            boilerplate_chunks += bool(BOILERPLATE.search(body_text))
+            empty_chunks += len(body_text) == 0
+            oversized_chunks += len(body_text) > max_chunk_chars
     finally:
         if hasattr(q_client, "close"):
             q_client.close()
 
     neo_uri = getattr(config, "NEO4J_URI", "bolt://localhost:7687")
     neo_user = getattr(config, "NEO4J_USER", "neo4j")
-    neo_pwd = getattr(config, "NEO4J_PASSWORD", "vietlawbert2026")
+    neo_pwd = getattr(config, "NEO4J_PASSWORD", "")
 
     driver = GraphDatabase.driver(neo_uri, auth=(neo_user, neo_pwd), connection_acquisition_timeout=15.0)
     try:
@@ -445,9 +446,9 @@ def main():
             allow_administrative=args.allow_administrative,
         )
         doc_ids = {
-            str(r.get("item_id") or r.get("doc_id") or r.get("id")).strip()
+            str(r.get("item_id") or r.get("doc_id") or r.get("id") or "").strip()
             for r in safe_read_jsonl(args.crawl_file)
-            if str(r.get("item_id") or r.get("doc_id") or r.get("id")).strip()
+            if (r.get("item_id") or r.get("doc_id") or r.get("id"))
         }
 
     if args.databases:

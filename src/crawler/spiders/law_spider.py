@@ -1,6 +1,11 @@
 """
-law_spider.py - Con nhện thu thập toàn diện văn bản quy phạm pháp luật (VBPL).
-Tích hợp Next.js Server Action, Backpressure chủ động, Periodic Page Refresh và Dual OCR Mode.
+Con nhện Scrapy-Playwright thu thập toàn văn, lược đồ quan hệ và phụ lục từ Cổng VBPL.
+
+Vai trò trong kiến trúc:
+- Khai thác API Next.js Server Action kết hợp điều tiết tải chủ động (backpressure),
+  tự làm mới trang Chromium sau mỗi 100 trang (kèm điều hướng lại `HOME_URL` để giữ đúng
+  origin CORS), tải phụ lục ZIP và hỗ trợ hai chế độ OCR (trực tiếp hoặc trì hoãn theo lô).
+- Ghi nhận các văn bản lỗi về `crawl_failures.jsonl` để `RescueSpider` tái thu thập sau.
 """
 
 from __future__ import annotations
@@ -244,6 +249,8 @@ class LawSpider(scrapy.Spider):
                     ctx = page.context
                     await page.close()
                     page = await ctx.new_page()
+                    # Điều hướng lại HOME_URL để trang mới mang đúng origin vbpl.vn, tránh lỗi CORS khi gọi fetch().
+                    await page.goto(self.HOME_URL, wait_until="domcontentloaded", timeout=30000)
 
                 while self._get_in_flight_count() >= 80:
                     await asyncio.sleep(1.0)

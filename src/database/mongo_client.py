@@ -67,6 +67,9 @@ def build_doc_record(doc_record: Dict[str, Any], doc_id: str, full_text: str) ->
         "eff_status": _name(md.get("effStatus") or ma.get("effStatus")) or None,
         "legal_fields": _names(md.get("documentFields")),
         "legal_majors": _names(md.get("documentMajors")),
+        "content_source": str(doc_record.get("content_source") or "").strip() or None,
+        "local_pdf_path": str(doc_record.get("local_pdf_path") or "").strip() or None,
+        "rescued_from": str(doc_record.get("rescued_from") or "").strip() or None,
         "full_text": full_text,
     }
 

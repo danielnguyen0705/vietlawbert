@@ -1,6 +1,11 @@
 """
-text_cleaner.py - Bộ lọc nhiễu và trích xuất siêu dữ liệu hành chính cho văn bản pháp luật VN.
-Khử boilerplate (quốc hiệu, tiêu ngữ, chữ ký, nơi nhận) mà không làm mất điều khoản thi hành.
+Bộ làm sạch văn bản hành chính và trích xuất siêu dữ liệu cơ bản cho văn bản pháp luật VN.
+
+Vai trò trong kiến trúc:
+- Chuẩn hóa mã Unicode (NFC), loại bỏ phần quốc hiệu/tiêu ngữ/nơi nhận/khối chữ ký thừa
+  nhưng vẫn giữ nguyên phần căn cứ (khi bật `keep_preamble`) và toàn bộ điều khoản thi hành.
+- Cung cấp các hàm trích xuất dự phòng cho loại văn bản, số hiệu và ngày có hiệu lực
+  khi bản ghi thiếu siêu dữ liệu cấu trúc từ API.
 """
 
 from __future__ import annotations
@@ -31,17 +36,22 @@ SIGNATURE_PATTERNS = [
     re.compile(r"^\s*Ký\s*(?:như|ngày|tên)\s*[:\.]?", re.IGNORECASE | re.MULTILINE),
 ]
 
-# Mở đầu KHỐI KÝ (biến thể gạch chéo T/M, K/T mà SIGNATURE_PATTERNS cũ bỏ sót; TL./thừa lệnh).
-SIGNATURE_BLOCK_START = re.compile(r"^\s*(?:TM\.|KT\.|TL\.|T\s*/\s*M|K\s*/\s*T|THỪA\s*LỆNH)\b", re.IGNORECASE)
-# Dòng chức danh người ký đứng RIÊNG (chữ ký cuối văn bản: 'PHÓ CHỦ TỊCH', 'BỘ TRƯỞNG'...).
+# Mở đầu KHỐI KÝ (biến thể dấu chấm TM./KT./TL. không dùng \b sau '.', biến thể gạch chéo T/M, K/T).
+SIGNATURE_BLOCK_START = re.compile(r"^\s*(?:TM\.|KT\.|TL\.|T\s*/\s*M\b|K\s*/\s*T\b|THỪA\s*LỆNH\b)", re.IGNORECASE)
+# Dòng chức danh người ký đứng RIÊNG (chữ ký cuối văn bản: 'THỦ TƯỚNG', 'PHÓ CHỦ TỊCH', 'BỘ TRƯỞNG'...).
 SIGNATURE_TITLE_LINE = re.compile(
-    r"^\s*(?:CHỦ\s*TỊCH|PHÓ\s*CHỦ\s*TỊCH|THỨ\s*TRƯỞNG|BỘ\s*TRƯỞNG|TỔNG\s*GIÁM\s*ĐỐC|GIÁM\s*ĐỐC"
-    r"|TỔNG\s*CỤC\s*TRƯỞNG|CỤC\s*TRƯỞNG|VỤ\s*TRƯỞNG|CHÁNH\s*ÁN|VIỆN\s*TRƯỞNG)\s*$",
+    r"^\s*(?:THỦ\s*TƯỚNG|PHÓ\s*THỦ\s*TƯỚNG|CHỦ\s*TỊCH|PHÓ\s*CHỦ\s*TỊCH|THỨ\s*TRƯỞNG|BỘ\s*TRƯỞNG"
+    r"|TỔNG\s*GIÁM\s*ĐỐC|GIÁM\s*ĐỐC|TỔNG\s*CỤC\s*TRƯỞNG|CỤC\s*TRƯỞNG|VỤ\s*TRƯỞNG|CHÁNH\s*ÁN|VIỆN\s*TRƯỞNG)\s*$",
     re.IGNORECASE)
 
 NOI_NHAN_START_PATTERN = re.compile(r"^\s*(?:[-*]\s*)?Nơi\s*nhận\s*[:\.]?", re.IGNORECASE)
 STRUCTURAL_BOUNDARY_PATTERN = re.compile(
-    r"^\s*(?:#{1,6}\s*|Điều\s+\d+[a-zA-Z]?|CHƯƠNG\s+[IVXLCDM\d]+|MỤC\s+\d+|PHẦN\s+[IVXLCDM\d]+)",
+    r"^\s*(?:#{1,6}\s*|Điều\s+\d+[a-zA-ZđĐ]?|CHƯƠNG\s+[IVXLCDM\d]+|MỤC\s+\d+|PHẦN\s+[IVXLCDM\d]+)",
+    re.IGNORECASE,
+)
+# Ranh giới phụ lục / văn bản ban hành kèm theo sau khối chữ ký (không được để in_signature nuốt mất).
+ATTACHED_BOUNDARY_PATTERN = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:PHỤ\s*LỤC|QUY\s*CHẾ|QUY\s*ĐỊNH|ĐIỀU\s*LỆ|NỘI\s*QUY|MẪU\s*SỐ)\b",
     re.IGNORECASE,
 )
 
@@ -78,9 +88,10 @@ def clean_boilerplate(text: str, keep_preamble: bool = False) -> str:
             cleaned_lines.append("")
             continue
 
-        if STRUCTURAL_BOUNDARY_PATTERN.match(stripped):
+        if STRUCTURAL_BOUNDARY_PATTERN.match(stripped) or ATTACHED_BOUNDARY_PATTERN.match(stripped):
             body_started = True
-            in_signature = False   # một Điều/Chương mới → kết thúc khối ký (nếu đang mở)
+            in_signature = False   # gặp Điều/Chương/Phụ lục/Quy chế mới → đóng khối chữ ký
+            in_noi_nhan = False
 
         # Khối ký: một khi mở, bỏ mọi dòng (chức danh + tên người ký) đến ranh giới cấu trúc kế.
         if in_signature:
@@ -140,28 +151,46 @@ def extract_preamble(text: str) -> Optional[str]:
 
 
 def extract_doc_type(text: str) -> str:
-    text_upper = normalize_unicode(text).upper()
+    """Trích loại văn bản từ phần đầu, ưu tiên dòng tiêu đề độc lập trước rồi mới quét thân đầu.
 
+    Bỏ qua các dòng mở đầu bằng 'CĂN CỨ' để tránh dòng 'Căn cứ Luật...' trong Nghị định/Thông tư
+    làm nhận nhầm loại văn bản thành 'Luật'.
+    """
+    text_upper = normalize_unicode(text).upper()
+    head = text_upper[:1000]
+
+    # Đặt các loại cụ thể trước 'LUẬT' và ưu tiên khớp đầu dòng tiêu đề.
     doc_types = [
         ("HIẾN PHÁP", "Hiến pháp"),
         ("BỘ LUẬT", "Bộ luật"),
-        ("LUẬT", "Luật"),
+        ("THÔNG TƯ LIÊN TỊCH", "Thông tư liên tịch"),
         ("NGHỊ QUYẾT LIÊN TỊCH", "Nghị quyết liên tịch"),
-        ("NGHỊ QUYẾT", "Nghị quyết"),
-        ("PHÁP LỆNH", "Pháp lệnh"),
-        ("LỆNH", "Lệnh"),
         ("NGHỊ ĐỊNH", "Nghị định"),
         ("QUYẾT ĐỊNH", "Quyết định"),
-        ("THÔNG TƯ LIÊN TỊCH", "Thông tư liên tịch"),
         ("THÔNG TƯ", "Thông tư"),
+        ("NGHỊ QUYẾT", "Nghị quyết"),
+        ("PHÁP LỆNH", "Pháp lệnh"),
         ("CHỈ THỊ", "Chỉ thị"),
         ("QUY CHẾ", "Quy chế"),
         ("ĐIỀU LỆ", "Điều lệ"),
+        ("LUẬT", "Luật"),
+        ("LỆNH", "Lệnh"),
     ]
 
+    # Ưu tiên 1: khớp ở đầu dòng (loại trừ dòng 'Căn cứ ...')
+    non_preamble_lines = [
+        ln.strip() for ln in head.splitlines()
+        if ln.strip() and not ln.strip().startswith("CĂN CỨ")
+    ]
+    for ln in non_preamble_lines[:15]:
+        for keyword, label in doc_types:
+            if re.match(rf"^(?:#|\*|\s)*{keyword}\b", ln):
+                return label
+
+    # Ưu tiên 2: dự phòng tìm trong phần đầu đã loại các dòng 'Căn cứ ...'
+    filtered_head = "\n".join(non_preamble_lines)
     for keyword, label in doc_types:
-        pattern = rf"(?:^|\n|\b){keyword}\b"
-        if re.search(pattern, text_upper[:1000]):
+        if re.search(rf"(?:^|\n|\b){keyword}\b", filtered_head):
             return label
 
     return "Văn bản khác"

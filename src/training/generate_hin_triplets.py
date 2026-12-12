@@ -53,7 +53,11 @@ class HINTripletMiner:
     ):
         self.neo4j_uri = neo4j_uri or os.getenv("NEO4J_URI") or config.NEO4J_URI
         self.neo4j_user = neo4j_user or os.getenv("NEO4J_USER") or config.NEO4J_USER
-        self.neo4j_password = neo4j_password or os.getenv("NEO4J_PASSWORD") or getattr(config, "NEO4J_PASSWORD", "vietlawbert2026")
+        self.neo4j_password = (
+            neo4j_password
+            if neo4j_password is not None
+            else (os.getenv("NEO4J_PASSWORD") or getattr(config, "NEO4J_PASSWORD", ""))
+        )
         self.es_host = es_host or os.getenv("ES_HOST") or getattr(config, "ES_HOST", "http://localhost:9200")
         self.es_index = es_index or getattr(config, "ES_INDEX_NAME", "vietlaw_sparse_idx")
         self.graph_emb_file = Path(graph_emb_path) if graph_emb_path else (ARTIFACTS_DIR / "graph_embeddings_128d.parquet")
@@ -110,7 +114,7 @@ class HINTripletMiner:
         seen: Set[Tuple[str, str]] = set()
         half_limit = max(1000, limit // 2)
 
-        # 1. Cặp nội văn bản
+        # 1. Cặp nội văn bản (trả thêm doc_id để chặn false negative cùng văn bản khi lấy BM25)
         intra_query = """
         MATCH (d:LawDocument)-[:HAS_CHUNK]->(c1:Chunk)
         MATCH (d)-[:HAS_CHUNK]->(c2:Chunk)
@@ -120,15 +124,18 @@ class HINTripletMiner:
                coalesce(c1.content, '') AS a_text,
                c2.chunk_id AS p_id,
                coalesce(c2.content, '') AS p_text,
-               coalesce(c1.chapter_id, c1.macro_label, d.doc_number, c1.chunk_id) AS macro
+               d.doc_id AS a_doc_id,
+               d.doc_id AS p_doc_id,
+               CASE WHEN c1.chapter_id IS NOT NULL AND c1.chapter_id <> '' THEN c1.chapter_id
+                    ELSE coalesce(c1.macro_label, d.doc_number, c1.chunk_id) END AS macro
         LIMIT $limit
         """
 
-        # 2. Cặp liên văn bản hướng dẫn/dẫn chiếu (giữ nguyên d1 trong scope)
+        # 2. Cặp liên văn bản ngữ nghĩa chặt (đã loại CAN_CU_BAN_HANH nhiễu hub >70% đồ thị)
         inter_query = """
         MATCH (d1:LawDocument)-[r:LEGAL_RELATION]->(d2:LawDocument)
-        WHERE r.type IN [
-            'CAN_CU_BAN_HANH', 'DAN_CHIEU', 'QUY_DINH_CHI_TIET_HUONG_DAN', 'HOP_NHAT',
+        WHERE toUpper(r.type) IN [
+            'DAN_CHIEU', 'QUY_DINH_CHI_TIET_HUONG_DAN', 'HOP_NHAT',
             'HUONG_DAN_AP_DUNG', 'SUA_DOI_BO_SUNG', 'GIAI_THICH'
         ]
         WITH d1, d2, r LIMIT 5000
@@ -141,18 +148,25 @@ class HINTripletMiner:
                coalesce(c1.content, '') AS a_text,
                c2.chunk_id AS p_id,
                coalesce(c2.content, '') AS p_text,
-               coalesce(c1.chapter_id, c1.macro_label, d1.doc_number, c1.chunk_id) AS macro
+               d1.doc_id AS a_doc_id,
+               d2.doc_id AS p_doc_id,
+               CASE WHEN c1.chapter_id IS NOT NULL AND c1.chapter_id <> '' THEN c1.chapter_id
+                    ELSE coalesce(c1.macro_label, d1.doc_number, c1.chunk_id) END AS macro
         LIMIT $limit
         """
 
         with self.driver.session() as session:
             for rec in session.run(intra_query, limit=half_limit):
                 u, v = str(rec["a_id"]), str(rec["p_id"])
-                if u and v and u != v and (u, v) not in seen:
+                a_clean = self._strip_meta_prefix(str(rec["a_text"]))
+                p_clean = self._strip_meta_prefix(str(rec["p_text"]))
+                if u and v and u != v and len(a_clean) >= 30 and len(p_clean) >= 30 and (u, v) not in seen:
                     seen.add((u, v))
                     pairs.append({
-                        "anchor_id": u, "anchor_text": str(rec["a_text"]),
-                        "positive_id": v, "positive_text": str(rec["p_text"]),
+                        "anchor_id": u, "anchor_text": a_clean,
+                        "positive_id": v, "positive_text": p_clean,
+                        "anchor_doc_id": str(rec.get("a_doc_id") or ""),
+                        "positive_doc_id": str(rec.get("p_doc_id") or ""),
                         "hierarchy_label": str(rec["macro"]),
                     })
 
@@ -160,11 +174,15 @@ class HINTripletMiner:
             if rem > 0:
                 for rec in session.run(inter_query, limit=rem):
                     u, v = str(rec["a_id"]), str(rec["p_id"])
-                    if u and v and u != v and (u, v) not in seen:
+                    a_clean = self._strip_meta_prefix(str(rec["a_text"]))
+                    p_clean = self._strip_meta_prefix(str(rec["p_text"]))
+                    if u and v and u != v and len(a_clean) >= 30 and len(p_clean) >= 30 and (u, v) not in seen:
                         seen.add((u, v))
                         pairs.append({
-                            "anchor_id": u, "anchor_text": str(rec["a_text"]),
-                            "positive_id": v, "positive_text": str(rec["p_text"]),
+                            "anchor_id": u, "anchor_text": a_clean,
+                            "positive_id": v, "positive_text": p_clean,
+                            "anchor_doc_id": str(rec.get("a_doc_id") or ""),
+                            "positive_doc_id": str(rec.get("p_doc_id") or ""),
                             "hierarchy_label": str(rec["macro"]),
                         })
 
@@ -187,9 +205,28 @@ class HINTripletMiner:
     RETURN ca.chunk_id AS anchor_id, coalesce(ca.content,'') AS anchor_text,
            cp.chunk_id AS positive_id, coalesce(cp.content,'') AS positive_text,
            cn.chunk_id AS negative_id, coalesce(cn.content,'') AS negative_text,
-           coalesce(ca.chapter_id, ca.macro_label, a.doc_number, ca.chunk_id) AS hierarchy_label
+           CASE WHEN ca.chapter_id IS NOT NULL AND ca.chapter_id <> '' THEN ca.chapter_id
+                ELSE coalesce(ca.macro_label, a.doc_number, ca.chunk_id) END AS hierarchy_label
     LIMIT $limit
     """
+
+    @staticmethod
+    def _strip_meta_prefix(text: str) -> str:
+        """Gỡ đầu mục `[META] ...` khỏi chunk huấn luyện để chặn học vẹt số hiệu văn bản."""
+        t = (text or "").strip()
+        if "[CONTENT]" in t:
+            head, body = t.split("[CONTENT]", 1)
+            hier = head.split("[HIERARCHY]", 1)[1].strip() if "[HIERARCHY]" in head else ""
+            return f"{hier}\n{body.strip()}".strip() if hier else body.strip()
+        if t.startswith("[META]") and "\n" in t:
+            return t.split("\n", 1)[1].strip()
+        return t
+
+    @staticmethod
+    def _graph_key(chunk_id: str) -> str:
+        """Ánh xạ `chunk_id` sang khóa nút Article/LawDocument của Node2Vec (`{doc}_art_N` hoặc `doc_id`)."""
+        m = re.match(r"^(.+_art_[^_]+)", chunk_id or "")
+        return m.group(1) if m else (chunk_id or "")
 
     def fetch_antagonistic_triplets(self, limit: int = 10000) -> List[Dict[str, Any]]:
         """Khai phá triplet hard-negative theo cực tính đối kháng (THAY_THE/BAI_BO) trực tiếp từ đồ thị."""
@@ -198,10 +235,12 @@ class HINTripletMiner:
         try:
             with self.driver.session() as session:
                 for r in session.run(self.ANTAGONISTIC_TRIPLET_CYPHER, limit=int(limit)):
-                    a_t, p_t, n_t = str(r["anchor_text"]), str(r["positive_text"]), str(r["negative_text"])
-                    if len(a_t.strip()) < 30 or len(p_t.strip()) < 30 or len(n_t.strip()) < 30:
+                    a_t = self._strip_meta_prefix(str(r["anchor_text"]))
+                    p_t = self._strip_meta_prefix(str(r["positive_text"]))
+                    n_t = self._strip_meta_prefix(str(r["negative_text"]))
+                    if len(a_t) < 30 or len(p_t) < 30 or len(n_t) < 30:
                         continue
-                    if n_t.strip() == a_t.strip() or n_t.strip() == p_t.strip():
+                    if n_t == a_t or n_t == p_t:
                         continue
                     out.append({
                         "anchor": a_t, "positive": p_t, "negative": n_t,
@@ -245,8 +284,20 @@ class HINTripletMiner:
             return " ".join(tokens[:10])
         return " ".join(salient[:12])
 
-    def _query_candidate_negatives(self, query_tokens: str, a_id: str, p_id: str, top_k: int = 10) -> List[Tuple[str, str, float]]:
+    def _query_candidate_negatives(
+        self,
+        query_tokens: str,
+        a_id: str,
+        p_id: str,
+        top_k: int = 10,
+        exclude_doc_ids: Optional[List[str]] = None,
+    ) -> List[Tuple[str, str, float]]:
         candidates = []
+        must_not: List[Dict[str, Any]] = [{"ids": {"values": [a_id, p_id]}}]
+        clean_ex_docs = [d for d in (exclude_doc_ids or []) if d]
+        if clean_ex_docs:
+            # Chặn lấy chunk khác trong cùng văn bản anchor/positive làm hard negative giả.
+            must_not.append({"terms": {"doc_id": clean_ex_docs}})
         if self.es_available:
             try:
                 res = self.es.search(
@@ -254,7 +305,7 @@ class HINTripletMiner:
                     query={
                         "bool": {
                             "must": [{"match": {"content": {"query": query_tokens, "operator": "or"}}}],
-                            "must_not": [{"ids": {"values": [a_id, p_id]}}],
+                            "must_not": must_not,
                         }
                     },
                     size=top_k,
@@ -262,9 +313,9 @@ class HINTripletMiner:
                 )
                 for h in res.get("hits", {}).get("hits", []):
                     c_id = str(h["_id"])
-                    c_text = h.get("_source", {}).get("content") or ""
+                    c_text = self._strip_meta_prefix(h.get("_source", {}).get("content") or "")
                     score = float(h.get("_score") or 1.0)
-                    if len(c_text.strip()) >= 30:
+                    if len(c_text) >= 30:
                         candidates.append((c_id, c_text, score))
                 if candidates:
                     return candidates
@@ -317,18 +368,27 @@ class HINTripletMiner:
             best_neg_id = "N/A"
             max_hardness = -float("inf")
 
-            candidates = self._query_candidate_negatives(query_tokens, a_id, p_id, top_k=top_neg_candidates)
+            exclude_docs = [item.get("anchor_doc_id", ""), item.get("positive_doc_id", "")]
+            candidates = self._query_candidate_negatives(
+                query_tokens, a_id, p_id, top_k=top_neg_candidates, exclude_doc_ids=exclude_docs
+            )
             # Chuẩn hóa Min-Max điểm BM25 theo TỪNG truy vấn (findings B2), thay cho clamp /25 cố định.
             bm_norms = minmax_norm([c[2] for c in candidates])
 
+            p_gkey = p_id if p_id in self.graph_embeddings else self._graph_key(p_id)
+            p_gvec = self.graph_embeddings.get(p_gkey)
             for (cand_id, cand_text, bm25_score), norm_bm25 in zip(candidates, bm_norms):
                 # LOẠI TRỪ FALSE NEGATIVE: Không được trùng anchor và không được trùng positive
                 if cand_text.strip() == p_text.strip() or cand_text.strip() == a_text.strip():
                     continue
 
-                s_p = 0.0
-                if p_id in self.graph_embeddings and cand_id in self.graph_embeddings:
-                    s_p = max(0.0, float(np.dot(self.graph_embeddings[p_id], self.graph_embeddings[cand_id])))
+                # Nếu thiếu vector đồ thị cho ứng viên hoặc positive, dùng mức trung tính 0.5
+                # thay vì 0.0 để không thiên vị các nút mồ côi chưa nhúng thành "mẫu khó nhất".
+                s_p = 0.5
+                c_gkey = cand_id if cand_id in self.graph_embeddings else self._graph_key(cand_id)
+                c_gvec = self.graph_embeddings.get(c_gkey)
+                if p_gvec is not None and c_gvec is not None:
+                    s_p = max(0.0, float(np.dot(p_gvec, c_gvec)))
 
                 # Hardness cao: Lexical match cao (dễ nhầm chữ) nhưng Graph similarity thấp (khác chế tài/nhánh luật)
                 hardness = beta * norm_bm25 + (1.0 - beta) * (1.0 - s_p)
@@ -378,26 +438,43 @@ def mine_and_export_hin_triplets(output_path: str, limit: int = 50000, beta: flo
     try:
         raw_pairs = miner.fetch_positive_pairs_from_neo4j(limit=limit)
         valid_pairs = [p for p in raw_pairs if len(p["anchor_text"].strip()) >= 30 and len(p["positive_text"].strip()) >= 30]
-        miner.load_graph_embeddings()
+        if strategy == "hin":
+            # Chỉ nạp 620MB vector đồ thị khi thực sự chạy chiến lược HIN (tiết kiệm RAM cho bm25/random).
+            miner.load_graph_embeddings()
         if strategy == "random":
             pos_texts = [p["positive_text"] for p in valid_pairs]
             rows = []
             for p in valid_pairs:
                 neg = random.choice(pos_texts)
-                if neg == p["positive_text"]:
+                if neg == p["positive_text"] or neg == p["anchor_text"]:
                     continue
-                rows.append({"anchor": p["anchor_text"], "positive": p["positive_text"], "negative": neg,
-                             "anchor_id": p["anchor_id"], "positive_id": p["positive_id"],
-                             "negative_id": "random", "neg_source": "random", "hardness_score": 0.0})
+                # Giữ nguyên `hierarchy_label` để công bằng RQ1: cả 3 chiến lược đều dùng cùng hàm mất mát SupCon.
+                rows.append({
+                    "anchor": p["anchor_text"],
+                    "positive": p["positive_text"],
+                    "negative": neg,
+                    "anchor_id": p["anchor_id"],
+                    "positive_id": p["positive_id"],
+                    "negative_id": "random",
+                    "hierarchy_label": p.get("hierarchy_label", "CHUNG"),
+                    "neg_source": "random",
+                    "hardness_score": 0.0,
+                })
             df_triplets = pd.DataFrame(rows[:limit])
         else:
-            df_bm25 = miner.mine_triplets(pairs=valid_pairs, beta=(1.0 if strategy == "bm25" else beta), max_triplets=limit)
             if strategy == "hin":
-                # Bổ sung hard-negative theo CỰC TÍNH đối kháng (THAY_THE/BAI_BO) — chất lượng cao hơn BM25
-                antagonistic = miner.fetch_antagonistic_triplets(limit=max(5000, limit // 5))
-                df_triplets = pd.concat([df_bm25, pd.DataFrame(antagonistic)], ignore_index=True) if antagonistic else df_bm25
+                # Giữ tổng ngân sách mẫu đúng bằng `limit` giữa các chiến lược RQ1 (80% BM25+HIN, 20% đối kháng).
+                antag_quota = min(max(1, limit // 5), limit)
+                antagonistic = miner.fetch_antagonistic_triplets(limit=antag_quota)
+                bm25_quota = max(0, limit - len(antagonistic))
+                df_bm25 = miner.mine_triplets(pairs=valid_pairs, beta=beta, max_triplets=bm25_quota)
+                df_triplets = (
+                    pd.concat([df_bm25, pd.DataFrame(antagonistic)], ignore_index=True)
+                    if antagonistic
+                    else df_bm25
+                )
             else:  # 'bm25': chỉ lexical, không thêm đối kháng HIN
-                df_triplets = df_bm25
+                df_triplets = miner.mine_triplets(pairs=valid_pairs, beta=1.0, max_triplets=limit)
 
         out_file = Path(output_path)
         out_file.parent.mkdir(parents=True, exist_ok=True)

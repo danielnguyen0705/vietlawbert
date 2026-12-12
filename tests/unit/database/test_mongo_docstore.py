@@ -33,7 +33,8 @@ _REC = {
 
 def test_build_doc_record_trich_du_truong_va_nguoi_ky():
     r = build_doc_record(_REC, "D1", "TOÀN VĂN ...")
-    assert len(r) == 15
+    assert len(r) == 18
+    assert r["content_source"] is None and r["local_pdf_path"] is None and r["rescued_from"] is None
     assert r["signer"] == "Trần Chí Hùng" and r["signer_title"] == "Phó Chủ tịch"
     assert r["doc_type"] == "Quyết định"
     assert r["issuer"] == "UBND Thành phố Cần Thơ"

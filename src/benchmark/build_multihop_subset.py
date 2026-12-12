@@ -147,6 +147,18 @@ def leaks_doc_number(question: str, *doc_numbers: str) -> bool:
     return False
 
 
+# Cụm lộ LOẠI QUAN HỆ A↔B (mách nước, khỏi phải đi qua cạnh đồ thị). Giữ cụm ĐẶC TRƯNG quan hệ,
+# tránh từ đơn phổ biến ('hướng dẫn') để không loại nhầm câu nghiệp vụ. Chỉnh được nếu yield thấp.
+_REL_LEAK = re.compile(
+    r"(dẫn\s*chiếu|thay\s*thế|sửa\s*đổi,?\s*bổ\s*sung|quy\s*định\s*chi\s*tiết|hướng\s*dẫn\s*thi\s*hành|"
+    r"DAN_CHIEU|THAY_THE|SUA_DOI_BO_SUNG|QUY_DINH_CHI_TIET|HUONG_DAN_AP_DUNG)", re.IGNORECASE)
+
+
+def leaks_relation(question: str) -> bool:
+    """Cổng 3 (phần 2): câu hỏi có lộ TÊN/loại quan hệ (dẫn chiếu, thay thế, sửa đổi bổ sung...) không."""
+    return bool(_REL_LEAK.search(str(question or "")))
+
+
 def clean_content(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
@@ -177,8 +189,10 @@ _NEC_SYS = ("Chỉ với DUY NHẤT đoạn văn bản dưới đây, có thể 
             "Trả về DUY NHẤT JSON {\"du\":true} hoặc {\"du\":false}.")
 _NEC_USER = "CÂU HỎI: {q}\n\nĐOẠN VĂN BẢN:\n{t}"
 
-_FAITH_SYS = ("Đáp án dưới đây có hoàn toàn dựa trên nội dung hai đoạn văn bản (không bịa thông tin ngoài) không? "
-              "Trả về DUY NHẤT JSON {\"trung_thuc\":true} hoặc {\"trung_thuc\":false}.")
+_FAITH_SYS = ("Kiểm TỪNG ý (mệnh đề) trong ĐÁP ÁN: mỗi ý có căn cứ trong đoạn A hoặc B không. "
+              "Nếu BẤT KỲ ý nào không có trong A+B (bịa, suy diễn, hoặc trích sai số điều/số hiệu) "
+              "thì trung_thuc=false. Trả về DUY NHẤT JSON {\"trung_thuc\":true} hoặc "
+              "{\"trung_thuc\":false,\"y_sai\":\"<ý không có căn cứ>\"}.")
 _FAITH_USER = "CÂU HỎI: {q}\nĐÁP ÁN: {ans}\n\nA:\n{a}\n\nB:\n{b}"
 
 
@@ -238,7 +252,7 @@ def fetch_content_chunks(client, doc_id: str, cap: int = 30) -> List[Dict[str, s
     for rec in client.execute_query(q, {"did": doc_id, "cap": cap}):
         title = hierarchy_title(rec["content"])   # tiêu đề điều — tín hiệu thủ tục chính xác nhất
         body = strip_headers(rec["content"])      # cắt header [META]/[HIERARCHY], giữ thân điều
-        if len(body) < 120 or is_procedural(title) or is_procedural(body[:220]):
+        if len(body) < 200 or is_procedural(title) or is_procedural(body[:220]):
             continue
         body = clean_content(body)[:1200]
         # content: thân sạch (dùng Jaccard/procedural). gen_content: GIỮ tiêu đề điều ([HIERARCHY], có "Điều X"
@@ -275,7 +289,8 @@ def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: st
     def _in_corpus(dn: str) -> bool:
         k = norm_docnum(dn)
         if k not in _corpus_cache:
-            _corpus_cache[k] = bool(_es.chunks_by_doc_number(k, size=1))
+            # ES lập chỉ mục doc_number gốc có dấu (vd 14/2022/NĐ-CP) → tra bản gốc trước rồi mới fallback chuẩn hóa.
+            _corpus_cache[k] = bool(_es.chunks_by_doc_number(dn, size=1) or _es.chunks_by_doc_number(k, size=1))
         return _corpus_cache[k]
 
     _before = len(pairs)
@@ -283,7 +298,8 @@ def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: st
     print(f"[Cổng corpus] giữ {len(pairs)}/{_before} cặp có CẢ hai gold trong corpus embed.", flush=True)
 
     kept, stats = [], {"corpus_pairs": len(pairs), "xet": 0, "leak_gate0": 0, "no_chunk": 0,
-                       "topic_mismatch": 0, "leak_docnum": 0, "single_hop": 0, "unfaithful": 0, "gen_err": 0}
+                       "topic_mismatch": 0, "leak_docnum": 0, "leak_relation": 0, "single_hop": 0,
+                       "unfaithful": 0, "gen_err": 0}
     seen_pairs: Set[FrozenSet[str]] = set()
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -328,16 +344,20 @@ def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: st
         q, ans = gen.get("question", ""), gen.get("answer", "")
         if not q or not ans:
             _bump("gen_err"); return None
-        if leaks_doc_number(q, p["a_dn"], p["b_dn"]):     # Cổng 3
+        if leaks_doc_number(q, p["a_dn"], p["b_dn"]):     # Cổng 3a: lộ số hiệu
             _bump("leak_docnum"); return None
+        if leaks_relation(q):                             # Cổng 3b: lộ loại quan hệ
+            _bump("leak_relation"); return None
         du_a = _parse_json(_chat(ver_client, ver_model, _NEC_SYS, _NEC_USER.format(q=q, t=ca["content"]))).get("du")
         du_b = _parse_json(_chat(ver_client, ver_model, _NEC_SYS, _NEC_USER.format(q=q, t=cb["content"]))).get("du")
-        if du_a is True or du_b is True:                  # Cổng 4a: cần CẢ HAI
-            _bump("single_hop"); return None
+        # Fail-closed cho Cổng 4a: chỉ cho qua khi CẢ HAI xác nhận rõ ràng `False` (không đủ nếu chỉ có 1 văn bản).
+        if du_a is not False or du_b is not False:
+            _bump("single_hop" if (du_a is True or du_b is True) else "ver_err"); return None
         faith = _parse_json(_chat(ver_client, ver_model, _FAITH_SYS,
                                   _FAITH_USER.format(q=q, ans=ans, a=ca["content"], b=cb["content"]))).get("trung_thuc")
-        if faith is False:                                # Cổng 4b: faithfulness
-            _bump("unfaithful"); return None
+        # Fail-closed cho Cổng 4b: chỉ cho qua khi bộ thẩm định xác nhận rõ `True`.
+        if faith is not True:
+            _bump("unfaithful" if faith is False else "ver_err"); return None
         return {"question": q.strip(),
                 "relevant_laws": [norm_docnum(p["a_dn"]), norm_docnum(p["b_dn"])],
                 "answer": ans.strip(),
@@ -373,9 +393,32 @@ def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: st
 def _make_client(base_env: str, key_env: str):
     from configs.config import config
     from openai import OpenAI
-    base = (getattr(config, base_env, None) or os.getenv(base_env) or "https://hhtechapi.net/v1").rstrip("/") + "/"
+    base = (getattr(config, base_env, None) or os.getenv(base_env) or "https://api.openai.com/v1").rstrip("/") + "/"
     key = getattr(config, key_env, None) or os.getenv(key_env) or ""
-    return OpenAI(base_url=base, api_key=key or "dummy")
+    return OpenAI(base_url=base, api_key=key or "dummy", timeout=30.0)
+
+
+def write_spotcheck_csv(jsonl_path: str, n: int = 40, seed: int = 42) -> str:
+    """Cổng 5: xuất CSV cho người duyệt tay — n câu ngẫu nhiên + cột tiêu chí chấm trống.
+    Thiết kế yêu cầu: tập sinh máy KHÔNG công bố khi chưa có bước duyệt tay này."""
+    items = [json.loads(l) for l in open(jsonl_path, encoding="utf-8") if l.strip()]
+    if not items:
+        return ""
+    random.Random(seed).shuffle(items)
+    sample = items[: min(n, len(items))]
+    csv_path = str(Path(jsonl_path).with_suffix("")) + "_spotcheck.csv"
+    cols = ["qid", "bucket", "relation_type", "relevant_laws", "question", "answer",
+            "multi_hop_ok", "faithful_ok", "no_leak_ok", "ro_nghia_ok", "ghi_chu"]
+    with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for it in sample:
+            w.writerow({"qid": it.get("qid", ""), "bucket": it.get("bucket", ""),
+                        "relation_type": it.get("relation_type", ""),
+                        "relevant_laws": " | ".join(it.get("relevant_laws", [])),
+                        "question": it.get("question", ""), "answer": it.get("answer", ""),
+                        "multi_hop_ok": "", "faithful_ok": "", "no_leak_ok": "", "ro_nghia_ok": "", "ghi_chu": ""})
+    return csv_path
 
 
 def main():
@@ -387,6 +430,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--triplets", default="outputs/artifacts/triplets/hin_triplets.parquet")
     ap.add_argument("--workers", type=int, default=10)
+    ap.add_argument("--spotcheck", type=int, default=40, help="Số câu xuất ra CSV duyệt tay (Cổng 5); 0 = tắt")
     args = ap.parse_args()
 
     from database.neo4j_client import Neo4jClient
@@ -400,6 +444,9 @@ def main():
         neo.close()
     print("THỐNG KÊ:", json.dumps(stats, ensure_ascii=False))
     print("OUT:", args.out)
+    if args.spotcheck > 0:
+        sc = write_spotcheck_csv(args.out, n=args.spotcheck)
+        print("SPOT-CHECK (Cổng 5 — DUYỆT TAY trước khi công bố):", sc or "(rỗng)")
 
 
 if __name__ == "__main__":

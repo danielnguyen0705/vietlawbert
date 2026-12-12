@@ -1,6 +1,10 @@
 """
-consume_embeddings.py - CLI điều phối vector hóa ngữ nghĩa và nạp vào Qdrant & Elasticsearch.
-Tích hợp Checkpoint Shard tự phục hồi, kiểm soát tài nguyên CPU/GPU và dọn rác bộ nhớ tự động.
+Lệnh CLI điều phối vector hóa ngữ nghĩa (BGE-M3 / MRL) và nạp Qdrant + Elasticsearch.
+
+Vai trò trong kiến trúc:
+- Quét các shard trong `RAW_SHARDS_DIR`, dùng checkpoint theo shard để tự phục hồi
+  nếu gián đoạn giữa chừng, kiểm tra phần cứng (`cuda`/`cpu`) và chủ động thu gom
+  bộ nhớ sau mỗi shard.
 """
 
 from __future__ import annotations
@@ -9,18 +13,17 @@ import os
 import gc
 import sys
 import argparse
-import logging
-from configs.logging_config import get_subsystem_logger
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+SRC_DIR = Path(__file__).resolve().parent.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 from cli import bootstrap_cli_env
 bootstrap_cli_env()
 
 import torch
+from configs.logging_config import get_subsystem_logger
 from configs.paths import RAW_SHARDS_DIR
 from configs.config import config
 from pipeline.ingest_pipeline import IngestPipelineWorker, load_checkpoint, save_checkpoint

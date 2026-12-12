@@ -1,7 +1,19 @@
 """
-config.py - Trung tâm điều phối tham số cấu hình hệ thống VietLawBERT (Kiến trúc v3 - 2026).
-Nạp biến môi trường từ .env và đồng bộ với Docker Compose (Qdrant, ES, Neo4j, Redis, Mongo).
-Tương thích toàn diện GPU Compute Capability >= 7.0 (Volta, Turing, Ampere, Ada, Hopper).
+config.py — Quản lý tập trung toàn bộ cấu hình và cờ thực nghiệm của VietLawBERT.
+
+Vai trò trong kiến trúc:
+    Đọc biến môi trường từ tệp `.env` ở gốc dự án (ưu tiên cấu hình từng máy để
+    chạy độc lập trên Linux, Windows và macOS) rồi cung cấp đối tượng `config`
+    duy nhất cho 4 kho lưu trữ (MongoDB, Neo4j, Qdrant, Elasticsearch), tầng
+    huấn luyện MRL, tầng truy xuất lai 2 tầng, mở rộng đồ thị và toán tử thời gian.
+
+Nguyên tắc an toàn và tái lập thực nghiệm:
+    - Không lưu khóa API hay mật khẩu thật trong mã nguồn; mọi bí mật đọc qua `.env`.
+    - Mọi cờ ablation (lọc hiệu lực Stage-1, chế độ mở rộng đồ thị, trọng số điều tiết
+      `w`, ngưỡng nút siêu bậc, toán tử thời gian tất định, shingle trên Elasticsearch)
+      đều chỉnh được qua biến môi trường hoặc tham số hàm mà không phải sửa mã nguồn.
+    - Tự kiểm tra phần cứng GPU (CUDA >= sm_70 hoặc Apple MPS) và hạ cấp an toàn về CPU
+      khi chạy trên máy cá nhân không có GPU tương thích.
 """
 
 from __future__ import annotations
@@ -35,11 +47,19 @@ def _check_valid_cuda() -> bool:
 
 
 def _resolve_embed_device() -> str:
+    """Chọn thiết bị suy luận an toàn theo thứ tự: biến môi trường -> CUDA sm_70+ -> MPS -> CPU."""
     target_device = os.getenv("EMBED_DEVICE", "").strip().lower()
     if not target_device:
-        return "cuda" if _check_valid_cuda() else "cpu"
+        if _check_valid_cuda():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
     if "cuda" in target_device and not _check_valid_cuda():
-        logger.warning("GPU hiện tại không hỗ trợ kernel sm_70+ (GTX 1050 Ti CC 6.1). Fallback an toàn về 'cpu'.")
+        logger.warning("GPU hiện tại không hỗ trợ kernel sm_70+. Hạ cấp an toàn về 'cpu'.")
+        return "cpu"
+    if target_device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        logger.warning("Thiết bị không hỗ trợ Apple MPS. Hạ cấp an toàn về 'cpu'.")
         return "cpu"
     return target_device
 
@@ -79,6 +99,9 @@ class Config:
     # Elasticsearch 8.x Sparse Retriever
     ES_HOST: str = os.getenv("ES_HOST", "http://localhost:9200")
     ES_INDEX_NAME: str = os.getenv("ES_INDEX_NAME", "vietlaw_sparse_idx")
+    ES_SHARDS: int = int(os.getenv("ES_SHARDS", 2))
+    # Tắt shingle 2-3 gram trên content theo mặc định để tránh bùng nổ mệnh đề Boolean (giảm P95 từ ~1s xuống <150ms).
+    ES_USE_SHINGLE: bool = os.getenv("ES_USE_SHINGLE", "0").lower() in ("1", "true", "yes")
 
     # Benchmark VLQA (CHỈ đánh giá, không train; KHÔNG commit — xem .gitignore).
     # Mỗi máy tự set trong .env: Windows D:\\UIT-HK7\\VietLawBERT\\VLQA ; Ubuntu /mnt/data/projects/VLQA
@@ -141,16 +164,31 @@ class Config:
     EVAL_API_KEY: str = os.getenv("EVAL_API_KEY", "")
     EVAL_API_BASE: str = os.getenv("EVAL_API_BASE", "https://openrouter.ai/api/v1")
 
-    # Siêu tham số hợp nhất RRF & Bơm điểm đồ thị
+    # Siêu tham số hợp nhất RRF, Stage-2 Reranker, Đồ thị và Toán tử Thời gian
     RRF_K: int = int(os.getenv("RRF_K", 60))
     RETRIEVAL_TOP_K: int = int(os.getenv("RETRIEVAL_TOP_K", 5))
+    # Stage-1 mặc định KHÔNG lọc cứng is_effective=True để không bỏ sót văn bản gốc (76,2% VLQA đã drift);
+    # hiệu lực hiện hành được phân giải tất định ở bước Toán tử Thời gian. Đặt =1 chỉ khi chạy baseline Naive Filtered.
+    MUST_BE_EFFECTIVE: bool = os.getenv("MUST_BE_EFFECTIVE", "0").lower() in ("1", "true", "yes")
+    RERANKER_MODEL: str = os.getenv("RERANKER_MODEL", "").strip()
+    ABSTAIN_MIN_SCORE: float = float(os.getenv("ABSTAIN_MIN_SCORE", 0.0))
+
     GRAPH_ALPHA: float = float(os.getenv("GRAPH_ALPHA", 0.2))
-    # Graph EXPANSION (Đề cương: theo vết 22 quan hệ để surface điều liên quan).
-    # Mặc định BẬT; thay cho cơ chế graph-cosine re-score (gây hại — xem RQ3 31/10).
-    GRAPH_EXPANSION: bool = os.getenv("GRAPH_EXPANSION", "1") in ("1","true","True")
-    GRAPH_EXPANSION_TOP_M: int = int(os.getenv("GRAPH_EXPANSION_TOP_M", 5))
-    # Trọng số danh sách expansion trong weighted-RRF (<1: chống query-drift; tune trên tập gán nhãn).
-    GRAPH_EXP_WEIGHT: float = float(os.getenv("GRAPH_EXP_WEIGHT", 0.3))
+    # Mở rộng đồ thị trên nhóm quan hệ bổ trợ sạch (loại bỏ CAN_CU_BAN_HANH nhiễu và tách riêng quan hệ thời gian).
+    GRAPH_EXPANSION: bool = os.getenv("GRAPH_EXPANSION", "1").lower() in ("1", "true", "yes")
+    # Chế độ hợp nhất đồ thị: "grounded_bridge_ce" (chấm bằng Cross-Encoder cầu nối cùng thang logit) hoặc "weighted_rrf".
+    GRAPH_EXP_MODE: str = os.getenv("GRAPH_EXP_MODE", "grounded_bridge_ce").strip().lower()
+    # Số văn bản mỏ neo Top-M (sau Stage-2 Rerank) dùng làm hạt giống mở rộng đồ thị.
+    GRAPH_EXPANSION_TOP_M: int = int(os.getenv("GRAPH_EXPANSION_TOP_M", 10))
+    # Trọng số điều tiết đóng góp của đồ thị (w < 1 chống query drift; chọn trên dev, khóa khi đánh giá test).
+    GRAPH_EXP_WEIGHT: float = float(os.getenv("GRAPH_EXP_WEIGHT", 0.1))
+    # Chặn các văn bản siêu bậc (ví dụ Hiến pháp, Luật khung được dẫn chiếu hàng nghìn lần) tránh làm tràn tập ứng viên.
+    GRAPH_MAX_HUB_DEGREE: int = int(os.getenv("GRAPH_MAX_HUB_DEGREE", 500))
+    GRAPH_MAX_NEIGHBORS_PER_SEED: int = int(os.getenv("GRAPH_MAX_NEIGHBORS_PER_SEED", 15))
+    # Tìm đoạn khớp trong văn bản hàng xóm bằng cả Qdrant Dense (payload filter doc_number) lẫn Elasticsearch BM25.
+    GRAPH_USE_DENSE_IN_DOCS: bool = os.getenv("GRAPH_USE_DENSE_IN_DOCS", "1").lower() in ("1", "true", "yes")
+    # Toán tử thời gian tất định (THAY_THE, BAI_BO, SUA_DOI_BO_SUNG) chạy sau truy xuất để kéo văn bản hiện hành B.
+    TEMPORAL_OPERATOR: bool = os.getenv("TEMPORAL_OPERATOR", "1").lower() in ("1", "true", "yes")
 
     # ==============================================================================
     # 5. THU THẬP DỮ LIỆU & OCR PIPELINE

@@ -1,6 +1,10 @@
 """
-html_to_md.py - Bộ chuyển đổi hàng loạt tài liệu HTML sang Markdown giữ nguyên cấu trúc.
-Khử sạch thẻ DOM rác của giao diện CMS và bảo toàn thẻ bảng biểu, tiêu đề pháp luật.
+Bộ chuyển đổi văn bản pháp luật từ HTML gốc sang Markdown giữ cấu trúc bảng biểu và tiêu đề.
+
+Vai trò trong kiến trúc:
+- Gỡ bỏ thẻ DOM giao diện thừa (`script`, `style`, thanh điều hướng), chuyển đổi bảng HTML
+  sang cú pháp bảng Markdown và chuẩn hóa các dòng tiêu đề phân cấp phục vụ tiền xử lý.
+- Hỗ trợ chạy độc lập qua CLI trên thư mục tệp HTML cục bộ với mã hóa UTF-8 đa nền tảng.
 """
 
 from __future__ import annotations
@@ -25,9 +29,11 @@ def tables_to_markdown(soup):
     text đã định dạng. Chạy TRƯỚC get_text()/html2text để bảng không bị dẹt thành các dòng token rời
     (lỗi ca 16/2026/QĐ-UBND: STT/Hạng mục/Cơ cấu% tách dòng, số lìa khỏi nhãn)."""
     from bs4 import NavigableString
-    for table in soup.find_all("table"):
+    # Duyệt ngược (bảng lồng bên trong trước, bảng ngoài sau) để không gây ValueError khi replace_with
+    # và không nhân bản hàng của bảng con vào bảng cha.
+    for table in reversed(soup.find_all("table")):
         rows_md = []
-        for i, tr in enumerate(table.find_all("tr")):
+        for tr in table.find_all("tr"):
             cells = tr.find_all(["td", "th"])
             if not cells:
                 continue

@@ -1,5 +1,9 @@
 """
-audit.py - CLI chạy kiểm định chất lượng (Quality Gate) cho Shards dữ liệu và CSDL phân tán.
+Lệnh CLI chạy kiểm định chất lượng dữ liệu (Quality Gate) cho shard thô và cụm CSDL.
+
+Vai trò trong kiến trúc:
+- Điểm vào dòng lệnh mỏng bọc `quality.crawl_audit.main`, tự nạp biến môi trường
+  và `PYTHONPATH` qua `cli.bootstrap_cli_env()` để chạy ổn định từ mọi thư mục.
 """
 
 from __future__ import annotations

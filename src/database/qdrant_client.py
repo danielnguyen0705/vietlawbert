@@ -1,6 +1,16 @@
 """
-qdrant_client.py - Lớp giao tiếp Qdrant Vector Engine phục vụ Dense Retrieval (d=256).
-Hỗ trợ HNSW Cosine Index, Deterministic UUIDv5 (RFC 4122), Type-safe Slicing và Exponential Backoff.
+qdrant_client.py — Lớp giao tiếp Qdrant Vector Engine cho truy xuất dày đặc (MRL d=256).
+
+Vai trò trong kiến trúc:
+    Quản lý collection vector HNSW Cosine, tạo chỉ mục payload cho các trường lọc
+    (`is_effective`, `doc_id`, `doc_number`, `macro_label`), nạp lô có retry theo
+    backoff lũy thừa và truy vấn láng giềng gần nhất toàn kho hoặc giới hạn trong
+    tập `doc_number` hàng xóm của đồ thị HIN.
+
+Đầu vào / đầu ra chính:
+    - `upsert_chunks`: nhận danh sách chunk có vector, cắt lát theo `vector_dim` và nạp Qdrant.
+    - `search_dense`: nhận vector truy vấn, tùy chọn lọc `must_be_effective` và `doc_numbers`,
+      trả về danh sách dict payload kèm `score` và `point_id`.
 """
 
 from __future__ import annotations
@@ -22,6 +32,7 @@ from qdrant_client.models import (
     Filter,
     FieldCondition,
     MatchValue,
+    MatchAny,
     PayloadSchemaType,
 )
 
@@ -206,17 +217,24 @@ class QdrantClientWrapper:
         collection_name: Optional[str] = None,
         top_k: int = 50,
         must_be_effective: bool = True,
+        doc_numbers: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """Tìm kiếm tương đồng ngữ nghĩa lát cắt d=256 kết hợp lọc hiệu lực."""
+        """Tìm kiếm tương đồng ngữ nghĩa lát cắt d=256; hỗ trợ lọc hiệu lực và lọc theo danh sách doc_number."""
         col_name = collection_name or self.default_collection
         vec_sub = query_vector[: self.vector_dim]
         query_list = vec_sub.tolist() if hasattr(vec_sub, "tolist") else [float(x) for x in vec_sub]
 
-        query_filter = None
+        conditions = []
         if must_be_effective:
-            query_filter = Filter(
-                must=[FieldCondition(key="is_effective", match=MatchValue(value=True))]
-            )
+            conditions.append(FieldCondition(key="is_effective", match=MatchValue(value=True)))
+        if doc_numbers:
+            clean_dns = [str(d).strip() for d in doc_numbers if str(d).strip()]
+            if not clean_dns:
+                return []
+            # Tận dụng payload index KEYWORD của doc_number để truy xuất ngữ nghĩa riêng trong hàng xóm đồ thị.
+            conditions.append(FieldCondition(key="doc_number", match=MatchAny(any=clean_dns[:200])))
+
+        query_filter = Filter(must=conditions) if conditions else None
 
         results = self.client.search(
             collection_name=col_name,

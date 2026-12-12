@@ -1,6 +1,10 @@
 """
-verify.py - CLI đối soát toàn vẹn dữ liệu 4 chiều End-to-End (Lineage Verification).
-Kiểm tra tính nhất quán: Canonical Shards == MongoDB == Neo4j HIN == Qdrant Vector Points == ES Docs.
+Lệnh CLI đối soát toàn vẹn dữ liệu đầu cuối giữa các kho lưu trữ (Lineage Verification).
+
+Vai trò trong kiến trúc:
+- Gọi `quality.pipeline_verifier.main` để đối chiếu tập mã văn bản và phân đoạn giữa
+  Canonical Shards, Neo4j HIN, Qdrant Vector và Elasticsearch Index, giúp phát hiện
+  lệch dữ liệu trước khi chạy huấn luyện hoặc đánh giá.
 """
 
 from __future__ import annotations

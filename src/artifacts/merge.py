@@ -1,7 +1,10 @@
 """
-merge.py - Ghép nối overlay vào checkpoint JSONL streaming an toàn bộ nhớ.
-Cung cấp API cho pipeline và điểm vào CLI cho cli.merge_artifacts.
-Khắc phục điểm nghẽn thuật toán O(N^2) khi hợp nhất danh sách ID lớn.
+Hợp nhất bản ghi cứu hộ (overlay) vào tệp shard JSONL/Gzip gốc theo luồng streaming.
+
+Vai trò trong kiến trúc:
+- Giữ bộ nhớ gọn khi ghép tập overlay vào các shard hàng nghìn văn bản, thay thế
+  bản ghi lỗi theo `item_id` với độ phức tạp O(N + M) thay vì O(N²).
+- Dùng chung cho cả `ocr_runner` lẫn lệnh CLI `cli.merge_artifacts`.
 """
 
 from __future__ import annotations

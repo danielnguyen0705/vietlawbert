@@ -26,9 +26,9 @@ from typing import Dict, List, Tuple
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "quality", "corpus_audit"))
 from corpus_gate import compute_vi_ratio  # noqa: E402
 
-# 1) Chữ ký số / metadata phát hành (bắt cả khi lẫn ký tự rác đầu dòng như "kau Cơ quan…")
+# 1) Chữ ký số / metadata phát hành: bắt buộc có dấu ':' sau nhãn để không xóa nhầm điều luật nhắc tới "chức vụ" / "chữ ký số".
 _SIG_RE = re.compile(
-    r"(cơ\s*quan\s*phát\s*hành|ký\s*bởi|thời\s*gian\s*ký|chức\s*vụ|chữ\s*ký\s*số"
+    r"(cơ\s*quan\s*phát\s*hành\s*:|ký\s*bởi\s*:|thời\s*gian\s*ký\s*:|chức\s*vụ\s*:|chữ\s*ký\s*số\s*:"
     r"|digitally\s*signed|email\s*:|signature\s*valid|người\s*ký\s*:)",
     re.IGNORECASE,
 )
@@ -42,7 +42,9 @@ _CAPS_RE = re.compile(r"^[^a-zàáảãạăằắẳẵặâầấẩẫậèé
 
 
 def _is_signature(line: str) -> bool:
-    return bool(_SIG_RE.search(line))
+    """Nhận diện dòng chữ ký số / metadata ngắn ở lề trang, bỏ qua câu điều luật dài."""
+    s = line.strip()
+    return len(s) <= 120 and bool(_SIG_RE.search(s))
 
 
 def _is_decorative_or_garbage(line: str) -> bool:

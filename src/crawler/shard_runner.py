@@ -1,6 +1,11 @@
 """
-shard_runner.py - Điều phối chiến dịch cào phân đoạn (Sharding Crawl Orchestrator).
-Tích hợp checkpoint tự phục hồi qua Scrapy JOBDIR, cách ly tiến trình con và đóng gói Gzip nguyên tử.
+Bộ điều phối chiến dịch thu thập văn bản pháp luật theo từng phân đoạn độc lập (Sharding).
+
+Vai trò trong kiến trúc:
+- Chia toàn bộ tập kết quả tìm kiếm thành các lát trang cố định (mỗi shard ~10 trang / 1.000
+  văn bản), chạy mỗi shard trong tiến trình con cách ly để giải phóng triệt để RAM Chromium.
+- Tự động xuất báo cáo kiểm toán từng shard (`.audit.json`), tách bản ghi cần OCR/lỗi sang
+  tệp `.quarantine.jsonl` và đóng gói kết quả chuẩn ra `.jsonl.gz`.
 """
 
 from __future__ import annotations

@@ -26,10 +26,7 @@ import pandas as pd
 from tqdm import tqdm
 from neo4j import GraphDatabase
 
-try:
-    torch.set_num_threads(2)
-except Exception:
-    pass
+# Cho phép PyTorch dùng tối đa lõi CPU khả dụng (hoặc GPU nếu có) thay vì khóa cứng 2 luồng.
 
 from configs.config import config
 from configs.paths import ARTIFACTS_DIR
@@ -46,7 +43,11 @@ class Neo4jGraphExtractor:
     def __init__(self, uri: Optional[str] = None, user: Optional[str] = None, password: Optional[str] = None):
         self.uri = uri or os.getenv("NEO4J_URI") or config.NEO4J_URI
         self.user = user or os.getenv("NEO4J_USER") or config.NEO4J_USER
-        self.password = password or os.getenv("NEO4J_PASSWORD") or getattr(config, "NEO4J_PASSWORD", "vietlawbert2026")
+        self.password = (
+            password
+            if password is not None
+            else (os.getenv("NEO4J_PASSWORD") or getattr(config, "NEO4J_PASSWORD", ""))
+        )
         self.driver = GraphDatabase.driver(self.uri, auth=(self.user, self.password), connection_acquisition_timeout=15.0)
         self.driver.verify_connectivity()
         logger.info("Kết nối Neo4j Engine thành công tại %s (User: %s).", self.uri, self.user)
@@ -56,40 +57,51 @@ class Neo4jGraphExtractor:
 
     def fetch_weighted_edges(self, legal_weight: float = 20.0) -> List[Tuple[str, str, float]]:
         """
-        Trích xuất cạnh đồ thị kèm TRỌNG SỐ, phân biệt theo loại:
-          - Cạnh phân cấp HAS_CHUNK / HAS_ARTICLE: trọng số 1.0. ĐƯA Article vào để chunk nối nhau
-            qua điều (sibling trong cùng điều) thay vì chỉ nối hình sao vào văn bản cha.
-          - Cạnh pháp lý LEGAL_RELATION (22 quan hệ): trọng số `legal_weight` (>>1), để random walk
-            đi qua quan hệ liên-văn-bản đủ thường xuyên → vector đồ thị mã hóa được ngữ nghĩa pháp lý.
-        Khắc phục gốc rễ graph_boost≈0: trước đây gộp mọi cạnh vô hướng + BỎ Article → đồ thị hình sao,
-        tín hiệu 22 quan hệ bị pha loãng tới ~0 (xác suất walk rẽ vào cạnh pháp lý ≈ n_legal/n_chunk ≈ 1-2%).
+        Trích xuất cạnh đồ thị có trọng số theo cực tính quan hệ trên nút LawDocument & Article:
+          - Loại bỏ nút :Chunk khỏi Node2Vec (giảm ~4x số nút, tăng mật độ cập nhật/nút; các tầng
+            truy xuất/khai phá ánh xạ chunk về `{doc}_art_N` hoặc `doc_id`).
+          - BỎ cạnh đối kháng (`THAY_THE`, `BAI_BO`, `DINH_CHI_THI_HANH`) khỏi random walk dương
+            để không kéo văn bản hết hiệu lực lại gần văn bản mới trong không gian đồ thị.
+          - Giảm trọng số `CAN_CU_BAN_HANH` (2.0) chống nhiễu hub; giữ trọng số `legal_weight` (20.0)
+            cho các cạnh ngữ nghĩa chặt (`QUY_DINH_CHI_TIET_HUONG_DAN`, `HUONG_DAN_AP_DUNG`,
+            `DAN_CHIEU`, `SUA_DOI_BO_SUNG`, `GIAI_THICH`, `HOP_NHAT`).
         """
+        antagonistic = {"THAY_THE", "BAI_BO", "DINH_CHI_THI_HANH"}
         cypher = """
         MATCH (s)-[r]->(t)
-        WHERE (s:LawDocument OR s:Chunk OR s:Article)
-          AND (t:LawDocument OR t:Chunk OR t:Article)
-        RETURN coalesce(s.chunk_id, s.article_id, s.doc_id) AS u,
-               coalesce(t.chunk_id, t.article_id, t.doc_id) AS v,
-               type(r) AS etype
+        WHERE (s:LawDocument OR s:Article)
+          AND (t:LawDocument OR t:Article)
+        RETURN coalesce(s.article_id, s.doc_id) AS u,
+               coalesce(t.article_id, t.doc_id) AS v,
+               type(r) AS etype,
+               toUpper(coalesce(r.type, '')) AS rtype
         """
         edges: List[Tuple[str, str, float]] = []
         n_legal = 0
-        logger.info("Đang truy xuất cạnh (có trọng số, gồm Article) từ Neo4j...")
+        n_skipped_antag = 0
+        logger.info("Đang truy xuất cạnh có phân biệt r.type (LawDocument + Article) từ Neo4j...")
         with self.driver.session() as session:
             result = session.run(cypher)
             for record in result:
-                u, v, etype = record["u"], record["v"], record["etype"]
+                u, v, etype, rtype = record["u"], record["v"], record["etype"], record["rtype"]
                 if not u or not v or str(u) == str(v):
                     continue
                 if etype == "LEGAL_RELATION":
-                    w = float(legal_weight)
+                    if rtype in antagonistic:
+                        n_skipped_antag += 1
+                        continue
+                    w = 2.0 if rtype == "CAN_CU_BAN_HANH" else float(legal_weight)
                     n_legal += 1
                 else:
                     w = 1.0
                 edges.append((str(u), str(v), w))
 
-        logger.info("✓ Trích xuất %d cạnh (trong đó %d cạnh pháp lý LEGAL_RELATION ×%.0f).",
-                    len(edges), n_legal, legal_weight)
+        logger.info(
+            "✓ Trích xuất %d cạnh (%d cạnh pháp lý sạch; đã loại %d cạnh đối kháng THAY_THE/BAI_BO).",
+            len(edges),
+            n_legal,
+            n_skipped_antag,
+        )
         if n_legal == 0:
             logger.warning("CẢNH BÁO: KHÔNG có cạnh LEGAL_RELATION — đồ thị chỉ còn cấu trúc phân cấp, "
                            "graph-rerank sẽ vô nghĩa. Kiểm tra build_hin_graph + ontology.")
@@ -236,6 +248,12 @@ def train_pytorch_node2vec(
             offsets = torch.randint(-window_size, window_size, (batch_size,))
             offsets[offsets >= 0] += 1
             ctx_pos = torch.clamp(pos + offsets, 0, walk_len - 1)
+            # Đảo hướng bước nhảy tại hai biên của chuỗi walk để tránh sinh cặp suy biến (u, u).
+            if walk_len > 1:
+                self_mask = ctx_pos == pos
+                if self_mask.any():
+                    alt = torch.where(pos == 0, torch.ones_like(pos), pos - 1)
+                    ctx_pos = torch.where(self_mask, alt, ctx_pos)
 
             target = walks_tensor[w_idx, pos]
             context = walks_tensor[w_idx, ctx_pos]
@@ -350,7 +368,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=3, help="Số epoch huấn luyện SGNS")
     parser.add_argument("--uri", default=os.getenv("NEO4J_URI", getattr(config, "NEO4J_URI", "bolt://localhost:7687")), help="URI Neo4j")
     parser.add_argument("--user", default=os.getenv("NEO4J_USER", getattr(config, "NEO4J_USER", "neo4j")), help="Tài khoản Neo4j")
-    parser.add_argument("--password", default=os.getenv("NEO4J_PASSWORD", getattr(config, "NEO4J_PASSWORD", "vietlawbert2026")), help="Mật khẩu Neo4j")
+    parser.add_argument("--password", default=os.getenv("NEO4J_PASSWORD", getattr(config, "NEO4J_PASSWORD", "")), help="Mật khẩu Neo4j")
     args = parser.parse_args()
 
     compute_and_export_embeddings(

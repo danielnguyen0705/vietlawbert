@@ -1,6 +1,18 @@
 """
-es_retriever.py - Động cơ truy xuất từ khóa thưa (Sparse Retrieval Engine) cho văn bản pháp luật.
-Sử dụng Elasticsearch 8.x với Custom Vietnamese Legal Analyzer và chuẩn hóa thứ tự Token Filter.
+es_retriever.py — Động cơ truy xuất từ khóa thưa (BM25) trên Elasticsearch 8.x.
+
+Vai trò trong kiến trúc:
+    Đảm nhiệm nhánh Sparse Retrieval (khớp chính xác số hiệu văn bản, đường dẫn
+    phân cấp và từ khóa chuyên ngành) trong tầng truy xuất lai Stage-1, đồng thời
+    hỗ trợ tìm kiếm giới hạn trong tập `doc_number` phục vụ mở rộng đồ thị HIN.
+
+Tối ưu độ trễ SLA (< 500 ms):
+    - Mặc định tắt `legal_shingle` (2–3 gram) trên trường `content` (`use_shingle=False`)
+      vì câu hỏi đa chặng dài 30–40 từ khi mở shingle sẽ tạo hàng trăm mệnh đề Boolean,
+      từng đẩy P95 lên 800–1.360 ms trên 3,85 triệu phân đoạn. Vẫn giữ cờ `use_shingle`
+      để chạy ablation khi cần đối chứng.
+    - Đặt `track_total_hits=False` và phân mảnh cấu hình được (`num_shards`, mặc định 2)
+      để Elasticsearch dừng sớm khi đủ Top-K.
 """
 
 from __future__ import annotations
@@ -18,6 +30,8 @@ class LegalElasticsearchRetriever:
         self,
         hosts: Optional[List[str] | str] = None,
         index_name: str = "vietlaw_sparse_idx",
+        num_shards: Optional[int] = None,
+        use_shingle: Optional[bool] = None,
     ):
         if hosts is None:
             raw_hosts = ["http://localhost:9200"]
@@ -26,19 +40,28 @@ class LegalElasticsearchRetriever:
         else:
             raw_hosts = list(hosts)
 
+        from configs.config import config
+
         self.hosts = raw_hosts
         self.index_name = index_name
+        self.num_shards = int(num_shards if num_shards is not None else getattr(config, "ES_SHARDS", 2))
+        self.use_shingle = bool(use_shingle if use_shingle is not None else getattr(config, "ES_USE_SHINGLE", False))
         self.client = Elasticsearch(hosts=self.hosts, request_timeout=60.0)
         self._ensure_index_and_analyzer()
 
     def _ensure_index_and_analyzer(self) -> None:
-        """Cấu hình Legal Analyzer chuẩn hóa thứ tự: lowercase -> vietnamese_stop -> asciifolding -> shingle."""
+        """Khởi tạo chỉ mục Elasticsearch với bộ phân tích tiếng Việt tối ưu cho độ trễ thấp."""
         if self.client.indices.exists(index=self.index_name):
             logger.info("Elasticsearch index [%s] đã sẵn sàng.", self.index_name)
             return
 
+        # Lọc từ dừng có dấu trước rồi mới bóc dấu thanh; chỉ bật shingle khi yêu cầu ablation.
+        analyzer_filters = ["lowercase", "vietnamese_stop", "asciifolding"]
+        if self.use_shingle:
+            analyzer_filters.append("legal_shingle")
+
         settings = {
-            "number_of_shards": 1,
+            "number_of_shards": self.num_shards,
             "number_of_replicas": 0,
             "analysis": {
                 "filter": {
@@ -49,7 +72,7 @@ class LegalElasticsearchRetriever:
                     "legal_shingle": {
                         "type": "shingle",
                         "min_shingle_size": 2,
-                        "max_shingle_size": 3,
+                        "max_shingle_size": 2,
                         "output_unigrams": True,
                     },
                 },
@@ -57,12 +80,7 @@ class LegalElasticsearchRetriever:
                     "vietnamese_legal_analyzer": {
                         "type": "custom",
                         "tokenizer": "standard",
-                        "filter": [
-                            "lowercase",
-                            "vietnamese_stop",   # Lọc từ dừng có dấu trước
-                            "asciifolding",      # Sau đó mới bóc tách dấu thanh
-                            "legal_shingle",
-                        ],
+                        "filter": analyzer_filters,
                     }
                 },
             },
@@ -134,14 +152,21 @@ class LegalElasticsearchRetriever:
         self,
         query: str,
         top_k: int = 50,
-        must_be_effective: bool = True,
+        must_be_effective: bool = False,
+        doc_numbers: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
+        """Truy xuất BM25; hỗ trợ lọc theo hiệu lực và giới hạn trong danh sách doc_number."""
         if not query or not query.strip():
             return []
 
-        filter_clauses = []
+        filter_clauses: List[Dict[str, Any]] = []
         if must_be_effective:
             filter_clauses.append({"term": {"is_effective": True}})
+        if doc_numbers:
+            clean_dns = [str(d).strip() for d in doc_numbers if str(d).strip()]
+            if not clean_dns:
+                return []
+            filter_clauses.append({"terms": {"doc_number.keyword": clean_dns[:200]}})
 
         es_query = {
             "bool": {
@@ -164,10 +189,12 @@ class LegalElasticsearchRetriever:
         }
 
         try:
+            # Tắt đếm tổng số khớp toàn kho (track_total_hits=False) để ES dừng sớm theo WAND, giảm mạnh P95.
             response = self.client.search(
                 index=self.index_name,
                 query=es_query,
                 size=top_k,
+                track_total_hits=False,
             )
             results = []
             for hit in response["hits"]["hits"]:
@@ -185,7 +212,7 @@ class LegalElasticsearchRetriever:
         self,
         query: str,
         top_k: int = 10,
-        must_be_effective: bool = True,
+        must_be_effective: bool = False,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """Giao diện chuẩn hóa tương thích cho các bộ evaluator và comparator."""
@@ -195,7 +222,7 @@ class LegalElasticsearchRetriever:
         self,
         query: str,
         top_k: int = 10,
-        must_be_effective: bool = True,
+        must_be_effective: bool = False,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """Alias tương thích ngược trỏ về search_sparse."""

@@ -1,6 +1,11 @@
 """
-database_inspection.py - Công cụ kiểm tra nhanh tình trạng và tính sẵn sàng của cụm CSDL lai.
-Kiểm định toàn diện: MongoDB, Neo4j (HIN), Qdrant (Dense 256d), Elasticsearch (Sparse) và Redis Cache.
+Công cụ kiểm tra nhanh trạng thái hoạt động của toàn bộ cụm 5 cơ sở dữ liệu lai VietLawBERT.
+
+Vai trò trong kiến trúc:
+- Kiểm tra lần lượt MongoDB, Neo4j (HIN), Qdrant (Dense MRL), Elasticsearch (Sparse)
+  và Redis (cache vector đồ thị); đánh dấu `WARNING` khi thiếu collection/index và `ERROR`
+  khi mất kết nối.
+- Trả về cấu trúc từ điển tổng hợp kèm cờ `all_healthy` để CLI và kịch bản CI tiêu thụ.
 """
 
 from __future__ import annotations
@@ -55,7 +60,7 @@ def inspect_neo4j() -> Dict[str, Any]:
 
     uri = getattr(config, "NEO4J_URI", "bolt://localhost:7687")
     user = getattr(config, "NEO4J_USER", "neo4j")
-    pwd = getattr(config, "NEO4J_PASSWORD", "vietlawbert2026")
+    pwd = getattr(config, "NEO4J_PASSWORD", "")
     result: Dict[str, Any] = {"status": "ERROR", "uri": uri}
 
     driver = None
@@ -158,7 +163,7 @@ def inspect_elasticsearch() -> Dict[str, Any]:
             doc_count = res.get("count", 0)
 
         result.update({
-            "status": "HEALTHY",
+            "status": "HEALTHY" if exists else "WARNING",
             "exists": bool(exists),
             "docs_indexed": doc_count,
         })
@@ -263,11 +268,105 @@ def inspect_database(json_format: bool = False, verbose: bool = False) -> int:
     return 0 if all_healthy else 1
 
 
+def check_4db_completeness(
+    min_docs: int = 150000,
+    min_chunks: int = 1300000,
+    max_es_qdrant_drift: float = 0.03,
+    check_qdrant: bool = True,
+) -> Dict[str, Any]:
+    """Cổng kiểm định đủ dữ liệu tiền-huấn-luyện (fail-closed) cho cả 4 CSDL lai.
+
+    Ngăn tuyệt đối việc chạy train/benchmark trên kho thiếu (như sự cố 8–10/12).
+    """
+    import httpx
+    from neo4j import GraphDatabase
+    from pymongo import MongoClient
+
+    metrics: Dict[str, Any] = {}
+    failures = []
+
+    try:
+        mc = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=5000)
+        mongo_docs = int(mc[config.MONGO_DB_NAME]["documents"].estimated_document_count())
+        mc.close()
+        metrics["mongo_docs"] = mongo_docs
+        if mongo_docs < min_docs:
+            failures.append(f"MongoDB thiếu văn bản: {mongo_docs:,} < {min_docs:,}")
+    except Exception as exc:
+        metrics["mongo_docs"] = -1
+        failures.append(f"MongoDB lỗi kết nối: {exc}")
+
+    try:
+        drv = GraphDatabase.driver(config.NEO4J_URI, auth=(config.NEO4J_USER, config.NEO4J_PASSWORD))
+        with drv.session() as s:
+            neo_docs = int(s.run("MATCH (n:LawDocument) RETURN count(n) AS c").single()["c"])
+            neo_arts = int(s.run("MATCH (n:Article) RETURN count(n) AS c").single()["c"])
+        drv.close()
+        metrics["neo4j_docs"] = neo_docs
+        metrics["neo4j_articles"] = neo_arts
+        if neo_docs < min_docs:
+            failures.append(f"Neo4j thiếu LawDocument: {neo_docs:,} < {min_docs:,}")
+        if neo_arts < 100000:
+            failures.append(f"Neo4j thiếu nút Article: {neo_arts:,} < 100,000")
+    except Exception as exc:
+        metrics["neo4j_docs"] = -1
+        failures.append(f"Neo4j lỗi kết nối: {exc}")
+
+    es_chunks = -1
+    try:
+        es_url = f"{config.ES_HOST.rstrip('/')}/{config.ES_INDEX_NAME}/_count"
+        r = httpx.get(es_url, timeout=10.0)
+        es_chunks = int(r.json().get("count", 0)) if r.status_code == 200 else -1
+        metrics["es_chunks"] = es_chunks
+        if es_chunks < min_chunks:
+            failures.append(f"Elasticsearch thiếu chunk: {es_chunks:,} < {min_chunks:,}")
+    except Exception as exc:
+        metrics["es_chunks"] = -1
+        failures.append(f"Elasticsearch lỗi kết nối: {exc}")
+
+    if check_qdrant:
+        try:
+            q_url = f"http://{config.QDRANT_HOST}:{config.QDRANT_PORT}/collections/{config.QDRANT_COLLECTION_NAME}"
+            r = httpx.get(q_url, timeout=10.0)
+            q_points = int(r.json().get("result", {}).get("points_count", 0)) if r.status_code == 200 else -1
+            metrics["qdrant_points"] = q_points
+            if q_points < min_chunks:
+                failures.append(f"Qdrant thiếu vector: {q_points:,} < {min_chunks:,}")
+            if es_chunks > 0 and q_points >= 0:
+                drift = abs(q_points - es_chunks) / max(1, es_chunks)
+                metrics["es_qdrant_drift"] = round(drift, 4)
+                if drift > max_es_qdrant_drift:
+                    failures.append(
+                        f"Lệch pha Qdrant ({q_points:,}) vs ES ({es_chunks:,}): {drift:.2%} > {max_es_qdrant_drift:.1%}"
+                    )
+        except Exception as exc:
+            metrics["qdrant_points"] = -1
+            failures.append(f"Qdrant lỗi kết nối: {exc}")
+    else:
+        metrics["qdrant_points"] = "skipped(--no-qdrant)"
+
+    return {"passed": len(failures) == 0, "metrics": metrics, "failures": failures}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Kiểm tra trạng thái cụm CSDL lai VietLawBERT")
     parser.add_argument("--json", action="store_true", help="Xuất báo cáo định dạng JSON")
     parser.add_argument("--verbose", action="store_true", help="Hiển thị chi tiết phân phối nhãn")
+    parser.add_argument("--verify-ready", action="store_true", help="Chạy cổng fail-closed kiểm đủ dữ liệu 4 CSDL trước khi train")
+    parser.add_argument("--min-docs", type=int, default=150000, help="Ngưỡng số văn bản tối thiểu (MongoDB & Neo4j)")
+    parser.add_argument("--min-chunks", type=int, default=1300000, help="Ngưỡng số chunk/vector tối thiểu (ES & Qdrant)")
+    parser.add_argument("--max-drift", type=float, default=0.03, help="Độ lệch tối đa giữa Qdrant và ES")
+    parser.add_argument("--no-qdrant", action="store_true", help="Bỏ qua kiểm tra Qdrant (dùng cho pha local CPU)")
     args = parser.parse_args()
+    if args.verify_ready:
+        res = check_4db_completeness(
+            min_docs=args.min_docs,
+            min_chunks=args.min_chunks,
+            max_es_qdrant_drift=args.max_drift,
+            check_qdrant=not args.no_qdrant,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["passed"] else 1
     return inspect_database(json_format=args.json, verbose=args.verbose)
 
 

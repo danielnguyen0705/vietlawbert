@@ -1,7 +1,14 @@
 """
-cypher_templates.py - Thư viện truy vấn Cypher chuẩn hóa cho mạng thông tin dị thể (HIN).
-Khớp chính xác với cấu trúc: LawDocument -> Article -> Chunk và 22 loại quan hệ pháp lý.
-Khắc phục triệt để lỗi cú pháp Neo4j 5+ và chặn đứng tích Descartes khi khai phá Triplet.
+cypher_templates.py — Thư viện truy vấn Cypher chuẩn hóa cho Mạng thông tin dị thể (HIN) trên Neo4j 5+.
+
+Vai trò trong kiến trúc:
+    Tập trung toàn bộ câu lệnh Cypher cho 3 tác vụ chính:
+    1. Mở rộng hàng xóm bổ trợ sạch có kiểm soát nút siêu bậc (`GET_TYPED_REFERENCE_NEIGHBORS_BATCH`):
+       lọc loại quan hệ ngay trong Neo4j trước `LIMIT` để 436.696 cạnh `CAN_CU_BAN_HANH`
+       không làm tràn mất các cạnh `QUY_DINH_CHI_TIET_HUONG_DAN` và `DAN_CHIEU`.
+    2. Toán tử thời gian tất định (`GET_TEMPORAL_REPLACEMENTS_BATCH`): truy vết hàng loạt
+       các cạnh `THAY_THE`, `BAI_BO`, `SUA_DOI_BO_SUNG` cho danh sách Top-K chỉ trong 1 vòng gọi DB.
+    3. Khai phá mẫu huấn luyện GG-SLM và truy vết phả hệ/tác động dây chuyền cho MCP.
 """
 
 from typing import Tuple, Dict, Any
@@ -37,10 +44,60 @@ ORDER BY Total_Affected_Count DESC
 LIMIT $limit
 """
 
-# Tra neighbor theo doc_number (khóa nhất quán ES<->Neo4j; doc_id KHÔNG đồng bộ).
+# Tra neighbor theo doc_number (giữ tương thích ngược cho caller cũ).
 GET_NEIGHBORS_BY_DOCNUM = """
 MATCH (d:LawDocument {doc_number: $doc_number})-[r:LEGAL_RELATION]-(n:LawDocument)
 RETURN DISTINCT r.type AS rel_type, n.doc_number AS neighbor_doc_number
+LIMIT $limit
+"""
+
+# Mở rộng hàng xóm BỔ TRỢ SẠCH theo lô (1 truy vấn duy nhất cho toàn bộ hạt giống):
+# - Lọc loại cạnh NGAY TRONG CYPHER (loại CAN_CU_BAN_HANH và quan hệ thời gian) trước khi LIMIT.
+# - Tính bậc nút hàng xóm (neighbor_degree) và loại nút siêu bậc (> max_hub_degree) để chống trôi truy vấn.
+# - Sắp xếp tất định theo độ ưu tiên cạnh (hướng dẫn/quy định chi tiết -> dẫn chiếu -> giải thích) và bậc tăng dần.
+GET_TYPED_REFERENCE_NEIGHBORS_BATCH = """
+UNWIND $doc_numbers AS seed_dn
+MATCH (d:LawDocument {doc_number: seed_dn})-[r:LEGAL_RELATION]-(n:LawDocument)
+WHERE toUpper(r.type) IN $rel_types
+  AND n.doc_number IS NOT NULL
+  AND n.doc_number <> 'N/A'
+  AND n.doc_number <> seed_dn
+WITH seed_dn, toUpper(r.type) AS rel_type, n,
+     COUNT { (n)-[:LEGAL_RELATION]-() } AS neighbor_degree
+WHERE neighbor_degree <= $max_hub_degree
+WITH seed_dn, rel_type, n.doc_number AS neighbor_doc_number,
+     coalesce(n.title, '') AS neighbor_title,
+     neighbor_degree,
+     CASE rel_type
+       WHEN 'QUY_DINH_CHI_TIET_HUONG_DAN' THEN 1
+       WHEN 'HUONG_DAN_AP_DUNG' THEN 1
+       WHEN 'DAN_CHIEU' THEN 2
+       WHEN 'GIAI_THICH' THEN 3
+       ELSE 4
+     END AS edge_priority
+ORDER BY edge_priority ASC, neighbor_degree ASC, neighbor_doc_number ASC
+RETURN DISTINCT seed_dn, rel_type, neighbor_doc_number, neighbor_title, neighbor_degree, edge_priority
+LIMIT $limit
+"""
+
+# Toán tử thời gian tất định theo lô (1 truy vấn duy nhất cho Top-K):
+# Với mỗi văn bản ứng viên A, tìm văn bản B có cạnh (B)-[THAY_THE | BAI_BO | SUA_DOI_BO_SUNG]->(A)
+# để kéo thẳng văn bản hiện hành B vào ngữ cảnh kèm trạng thái hiệu lực mà không làm trôi điểm RRF.
+GET_TEMPORAL_REPLACEMENTS_BATCH = """
+UNWIND $doc_numbers AS target_dn
+MATCH (b:LawDocument)-[r:LEGAL_RELATION]->(a:LawDocument {doc_number: target_dn})
+WHERE toUpper(r.type) IN ['THAY_THE', 'BAI_BO', 'SUA_DOI_BO_SUNG']
+  AND b.doc_number IS NOT NULL
+  AND b.doc_number <> 'N/A'
+  AND b.doc_number <> target_dn
+RETURN DISTINCT target_dn,
+       b.doc_number AS replacement_doc_number,
+       toUpper(r.type) AS rel_type,
+       coalesce(b.title, '') AS replacement_title,
+       coalesce(b.status, '') AS replacement_status,
+       coalesce(b.effective_date, b.issue_date, '') AS effective_from,
+       coalesce(b.has_full_text, true) AS replacement_has_full_text
+ORDER BY effective_from DESC, replacement_doc_number ASC
 LIMIT $limit
 """
 

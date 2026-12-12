@@ -1,14 +1,13 @@
 """
-generator.py - Động cơ sinh câu trả lời pháp lý với cơ chế Cascading Fallback (Kiến trúc v3).
-Tự động luân chuyển mô hình theo độ ưu tiên: Cloud SOTA (Claude/OpenRouter) -> Cloud Fast -> Local vLLM/Ollama.
-Tích hợp tính toán Attribution Score phục vụ đánh giá RQ4 (Grounded Legal Reasoning).
+Động cơ sinh câu trả lời pháp lý có kiểm chứng căn cứ và cơ chế dự phòng đa tầng (Kiến trúc v4).
 
-FIX (2026-10):
-  - System instruction tách riêng ra "role: system" → tránh Haiku guardrail
-  - Prompt user chỉ chứa context + query → câu trả lời đúng format "Căn cứ theo..."
-  - LegalGenerator.__init__ nhận tham số retriever= để tái sử dụng singleton
-  - LEGAL_SYSTEM_INSTRUCTION: Rule 5 (từ chối) là EXCLUSIVE với Rule 1-4 (trả lời)
-    → Không thể xảy ra đồng thời. Cấu trúc IF-ELSE thay vì OR.
+Vai trò trong kiến trúc:
+- Điều phối lời gọi LLM theo chuỗi dự phòng tuần tự (Primary Cloud → Secondary Cloud → Local Ollama).
+- Tích hợp 3 hàng rào an toàn cho RQ4: phát hiện prompt injection/lách luật, tự động từ chối
+  trả lời khi thiếu căn cứ (`should_abstain`), và đo điểm trích dẫn căn cứ (`attribution_score`).
+- Đưa trực tiếp cảnh báo hiệu lực thời gian (`temporal_warning`) và dấu vết cầu nối đồ thị
+  (`bridge_seed_doc`) từ `LegalHybridRetriever` v4 vào ngữ cảnh để LLM ưu tiên trích đúng văn bản
+  còn hiệu lực và ghi chú rõ văn bản đã bị thay thế/bãi bỏ.
 """
 
 from __future__ import annotations
@@ -52,7 +51,10 @@ LEGAL_SYSTEM_INSTRUCTION = (
     "  2. Nếu có nhiều văn bản, trích dẫn từng văn bản riêng rõ ràng.\n"
     "  3. Nếu tài liệu đề cập hành vi vi phạm (tổ chức, thực hiện, xúi giục...), "
     "nêu rõ từng đối tượng và mức phạt tương ứng.\n"
-    "  4. Tuyệt đối không suy diễn hoặc đưa thông tin ngoài phạm vi tài liệu đã cung cấp.\n\n"
+    "  4. Tuyệt đối không suy diễn hoặc đưa thông tin ngoài phạm vi tài liệu đã cung cấp.\n"
+    "  5. Nếu Cảnh báo hiệu lực ghi rõ văn bản thay thế/sửa đổi chưa có toàn văn trong kho, "
+    "phải nêu rõ số hiệu văn bản thay thế và khuyến nghị đối chiếu trên cổng VBPL, "
+    "không tự bịa nội dung điều khoản của văn bản thiếu toàn văn.\n\n"
 
     "TRƯỜNG HỢP B — KHI TÀI LIỆU KHÔNG CÓ NỘI DUNG LIÊN QUAN:\n"
     "Trả lời DUY NHẤT câu sau, không thêm bất kỳ nội dung nào khác:\n"
@@ -131,10 +133,10 @@ class ResilientLLMDispatcher:
     def _build_cascade_chain(self) -> List[LLMProviderNode]:
         chain = []
 
-        # Tầng 1: Primary Cloud SOTA (Claude Haiku 4.5 qua hhtechapi.net)
+        # Tầng 1: Primary Cloud SOTA (đọc hoàn toàn từ biến môi trường / config, không hardcode domain riêng)
         cloud_key = os.getenv("PRIMARY_LLM_API_KEY") or getattr(config, "PRIMARY_LLM_API_KEY", "")
-        cloud_base = os.getenv("PRIMARY_LLM_API_BASE") or getattr(config, "PRIMARY_LLM_API_BASE", "https://hhtechapi.net/v1/")
-        primary_model = os.getenv("PRIMARY_LLM_MODEL") or getattr(config, "PRIMARY_LLM_MODEL", "claude-haiku-4.5")
+        cloud_base = os.getenv("PRIMARY_LLM_API_BASE") or getattr(config, "PRIMARY_LLM_API_BASE", "https://api.openai.com/v1")
+        primary_model = os.getenv("PRIMARY_LLM_MODEL") or getattr(config, "PRIMARY_LLM_MODEL", "gpt-4o")
 
         if cloud_key and cloud_key.strip() and cloud_key.lower() != "ollama":
             chain.append(LLMProviderNode(
@@ -145,10 +147,10 @@ class ResilientLLMDispatcher:
                 timeout=15.0,
             ))
 
-        # Tầng 2: Secondary Cloud Fast (claude-sonnet-5-5 qua hhtechapi.net)
+        # Tầng 2: Secondary Cloud Fast
         fallback_key = os.getenv("FALLBACK_LLM_API_KEY") or getattr(config, "FALLBACK_LLM_API_KEY", "")
-        fallback_base = os.getenv("FALLBACK_LLM_API_BASE") or getattr(config, "FALLBACK_LLM_API_BASE", "https://hhtechapi.net/v1/")
-        fallback_model = os.getenv("FALLBACK_LLM_MODEL") or getattr(config, "FALLBACK_LLM_MODEL", "claude-sonnet-5-5")
+        fallback_base = os.getenv("FALLBACK_LLM_API_BASE") or getattr(config, "FALLBACK_LLM_API_BASE", "https://api.openai.com/v1")
+        fallback_model = os.getenv("FALLBACK_LLM_MODEL") or getattr(config, "FALLBACK_LLM_MODEL", "gemini-1.5-flash")
 
         if fallback_key and fallback_key.strip():
             chain.append(LLMProviderNode(
@@ -303,6 +305,12 @@ class LegalGenerator:
                 lines.append(f"- Hiệu lực: {_eff}")
             else:
                 lines.append(f"- Hiệu lực: {eff_date}")
+            # Đưa cảnh báo hiệu lực thời gian và cầu nối đồ thị v4 thẳng vào prompt để tránh trích nhầm luật cũ.
+            if c.get("temporal_warning"):
+                lines.append(f"- Cảnh báo hiệu lực: {c['temporal_warning']}")
+            if c.get("bridge_seed_doc"):
+                rel = c.get("bridge_rel_type") or "LIÊN_KẾT"
+                lines.append(f"- Liên kết đồ thị: {rel} từ {c['bridge_seed_doc']}")
             lines.append(f"- Phân vị: {h_path}")
             lines.append(f"- Nội dung: {content}")
             context_blocks.append("\n".join(lines))

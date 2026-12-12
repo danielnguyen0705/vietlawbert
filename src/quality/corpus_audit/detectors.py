@@ -100,8 +100,17 @@ def _is_broken_token(tok: str) -> bool:
 
 
 def detect_ocr_corruption(body: str, threshold: float = 0.12) -> tuple[bool, float]:
-    """Lỗi #1 — OCR/encoding vỡ. Trả (flag, tỉ lệ token vỡ)."""
-    toks = _RE_TOKEN.findall(body or "")
+    """Lỗi #1 — OCR/encoding vỡ. Trả (flag, tỉ lệ token vỡ).
+
+    Loại bỏ dấu `|` trên các dòng bảng Markdown hợp lệ (`^\\s*\\|.*\\|\\s*$`) trước khi tách
+    token để bảng ống ngắn (`|STT|Hạng mục|`) không bị phạt oan, trong khi `|` lạc trong
+    văn xuôi vẫn bị phát hiện là ký tự rác.
+    """
+    cleaned_lines = [
+        (ln.replace("|", " ") if re.match(r"^\s*\|.*\|\s*$", ln) else ln)
+        for ln in (body or "").splitlines()
+    ]
+    toks = _RE_TOKEN.findall("\n".join(cleaned_lines))
     toks = [t for t in toks if any(c.isalpha() for c in t)]
     if not toks:
         return False, 0.0
@@ -254,7 +263,8 @@ def detect_doctype_mismatch(meta: str, doc_type: str, doc_number: str = "") -> t
 # ---------------------------------------------------------------------------
 _STRUCT_KW = ("Phần", "Chương", "Mục", "Tiểu mục", "Điều", "Khoản", "Điểm")
 _RE_HIER_ARTICLE = re.compile(r"Điều\s+(\d+)")
-_RE_BODY_ARTICLE = re.compile(r"Điều\s+(\d+)")
+# Neo đầu đoạn để tránh bắt nhầm câu dẫn chiếu nội bộ ("theo quy định tại Điều 5...") trong Điều 10.
+_RE_BODY_ARTICLE = re.compile(r"^\s*(?:ĐIỀU|Điều)\s+(\d+)")
 
 
 def detect_hierarchy_anomaly(hierarchy: str, body: str, chunk_id: str = "") -> tuple[bool, str]:

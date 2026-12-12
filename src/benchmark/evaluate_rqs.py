@@ -1,10 +1,15 @@
 """
-benchmark/evaluate_rqs.py - Khung thực nghiệm khoa học giải quyết trọn vẹn 4 Research Questions (RQ1 - RQ4).
-Đo đạc 100% động:
-- RQ1: Đối chứng khai phá mẫu âm (Random vs BM25 vs HIN-RWR).
-- RQ2: Phân tích Pareto MRL qua độ trễ P95, RAM thực tế và Hit@10 / NDCG@10.
-- RQ3: Bóc tách 5 tầng kiến trúc truy xuất (Sparse, Dense, Hybrid, Graph, Cross-Encoder).
-- RQ4: Đánh giá độ trung thực RAG thật qua LLM-as-a-Judge (Faithfulness & Relevance).
+Khung thực nghiệm chuẩn hóa cho 4 câu hỏi nghiên cứu (RQ1–RQ4) và bộ đánh giá ngoại (VLQA, Multi-hop).
+
+Chức năng chính:
+- RQ1: Đối chứng chiến lược khai phá mẫu âm (Random vs BM25 vs HIN-RWR).
+- RQ2: Phân tích đường biên Pareto của biểu diễn Matryoshka (64d–1024d) theo độ chính xác, RAM và độ trễ.
+- RQ3: Bóc tách thành phần kiến trúc (Sparse, Dense, Hybrid, Reranker, Graph + Temporal) và đo P95.
+- RQ4: Sinh câu trả lời thực từ `LegalGenerator` rồi chấm độ trung thực bằng LLM-as-a-Judge (không cắt chuỗi thô).
+- P4-VLQA & P4-Multi-hop: Đánh giá độc lập theo tập `dev`/`test` khóa văn bản (`splits.py`), xuất đầy đủ
+  `Hit/MRR/NDCG/MAP/Set_Recall/Completeness@10`, phân rã nhóm (`stable/drifted`, `temporal/reference`),
+  kiểm định phi tham số (`Paired Permutation`, `Wilcoxon`, `McNemar`, `Bootstrap 95% CI`, `Holm-Bonferroni`),
+  lưu per-query JSONL và ghi nối tiếp vào sổ cái `results_ledger.csv`.
 """
 
 from __future__ import annotations
@@ -81,11 +86,13 @@ class UniversalEncoderWrapper:
             self.max_tokens = _safe_max_tokens(model_cfg)
 
             is_seq2seq = getattr(model_cfg, "is_encoder_decoder", False)
+            self.pooling_mode = "cls" if "bge" in str(model_id_or_path).lower() else "mean"
             if (path_obj / "model_meta.json").exists():
                 try:
                     with open(path_obj / "model_meta.json", "r", encoding="utf-8") as f:
                         meta = json.load(f)
                         is_seq2seq = meta.get("is_seq2seq", is_seq2seq)
+                        self.pooling_mode = meta.get("pooling_mode", self.pooling_mode)
                 except Exception:
                     pass
 
@@ -152,10 +159,13 @@ class UniversalEncoderWrapper:
                 with torch.no_grad():
                     outputs = self.core_encoder(**encoder_inputs)
                     last_hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
-                    mask = encoder_inputs["attention_mask"].unsqueeze(-1).expand(last_hidden.size()).float()
-                    sum_emb = torch.sum(last_hidden * mask, dim=1)
-                    sum_mask = torch.clamp(mask.sum(dim=1), min=1e-9)
-                    batch_vecs = (sum_emb / sum_mask).cpu().numpy()
+                    if getattr(self, "pooling_mode", "mean") == "cls":
+                        batch_vecs = last_hidden[:, 0].cpu().numpy()
+                    else:
+                        mask = encoder_inputs["attention_mask"].unsqueeze(-1).expand(last_hidden.size()).float()
+                        sum_emb = torch.sum(last_hidden * mask, dim=1)
+                        sum_mask = torch.clamp(mask.sum(dim=1), min=1e-9)
+                        batch_vecs = (sum_emb / sum_mask).cpu().numpy()
                     all_embs.append(batch_vecs)
             embs = np.vstack(all_embs)
 
@@ -528,18 +538,26 @@ class ScientificBenchmarkRunner:
         encoder = SentenceTransformer(config.BASE_MODEL_NAME, device=self.device)
         retriever = LegalHybridRetriever(qdrant_wrapper=qdrant, es_retriever=es, encoder_model=encoder)
 
-        # 4 chế độ RQ3: thêm 'hybrid_graph' (bật graph rerank qua env GRAPH_EXPANSION) để lộ giá trị tầng đồ thị.
+        # 4 chế độ RQ3 cô lập tuyệt đối: không để Temporal Operator hay Cosine Graph rò sang nhánh 'hybrid'.
         modes = ["sparse_only", "dense_only", "hybrid", "hybrid_graph"]
         csv_file = out_path / "rq3_architecture_ablation_latency.csv"
         rows = []
 
         _orig_ge = getattr(config, "GRAPH_EXPANSION", True)
+        _orig_to = getattr(config, "TEMPORAL_OPERATOR", True)
         for m in modes:
-            config.GRAPH_EXPANSION = (m == "hybrid_graph")   # retriever đọc config.GRAPH_EXPANSION (tĩnh), KHÔNG đọc os.environ
+            is_graph = (m == "hybrid_graph")
+            config.GRAPH_EXPANSION = is_graph
+            config.TEMPORAL_OPERATOR = is_graph
+            mode_kwargs = (
+                {"must_be_effective": False, "use_expansion": is_graph, "use_temporal_operator": is_graph, "use_cosine_graph": False}
+                if m in ("hybrid", "hybrid_graph")
+                else {"must_be_effective": False}
+            )
             hits, ndcgs, lats = [], [], []
             for s in test_samples:
                 t0 = time.perf_counter()
-                cands = retrieve_by_mode(retriever, s["query"], top_k=10, mode=m)
+                cands = retrieve_by_mode(retriever, s["query"], top_k=10, mode="hybrid" if is_graph else m, **mode_kwargs)
                 dt = (time.perf_counter() - t0) * 1000.0
 
                 metric = evaluate_query(cands, s, [10])
@@ -559,7 +577,8 @@ class ScientificBenchmarkRunner:
                 "SLA_Verification": sla_status
             })
 
-        config.GRAPH_EXPANSION = _orig_ge   # khôi phục
+        config.GRAPH_EXPANSION = _orig_ge
+        config.TEMPORAL_OPERATOR = _orig_to
 
         with open(csv_file, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -567,138 +586,447 @@ class ScientificBenchmarkRunner:
             w.writerows(rows)
         logger.info("✓ Đã lưu bảng RQ3 tại: %s", csv_file.resolve())
 
-    def evaluate_rq_vlqa_external(self, out_path: Path, top_k_eval: int = 10, n_samples: int = 0,
-                                  samples: Optional[List[Dict[str, Any]]] = None, out_prefix: str = "p4_vlqa"):
+    def evaluate_rq_vlqa_external(
+        self,
+        out_path: Path,
+        top_k_eval: int = 10,
+        n_samples: int = 0,
+        samples: Optional[List[Dict[str, Any]]] = None,
+        out_prefix: str = "p4_vlqa",
+        split: str = "all",
+        dev_ratio: float = 0.2,
+        must_be_effective: Optional[bool] = None,
+        reranker_model: Optional[str] = None,
+        graph_mode: Optional[str] = None,
+        graph_exp_weight: Optional[float] = None,
+        use_temporal_operator: Optional[bool] = None,
+        ledger_path: Optional[Path] = None,
+        dataset_label: Optional[str] = None,
+    ):
+        """Đánh giá truy xuất cấp văn bản trên tập ngoại (VLQA hoặc Multi-hop tách biệt).
+
+        Hỗ trợ chọn tập `dev`/`test`/`all` không rò rỉ văn bản, bật/tắt Cross-Encoder,
+        toán tử thời gian và chế độ mở rộng đồ thị, đồng thời xuất đầy đủ kiểm định
+        thống kê phi tham số (Permutation, Wilcoxon, McNemar, Holm-Bonferroni, Bootstrap CI)
+        và ghi vào sổ cái thống nhất `results_ledger.csv`.
         """
-        P4 — Đánh giá RA SỐ trên BỘ NGOẠI (mặc định VLQA; truyền `samples` để đo bộ khác, vd multihop)
-        ở cấp VĂN BẢN (doc_number). Chạy truy xuất THẬT qua kho đã đánh chỉ mục (Qdrant + ES + Graph)
-        theo từng chế độ Ablation; xuất Hit/MRR/NDCG/MAP@10 và P95 (SLA < 500ms), kèm t-test
-        NDCG@10 (Hybrid+Graph vs Hybrid vs Dense). Gold đa-văn-bản (multihop) chấm qua ground_truth_docs.
-        """
+        from benchmark.splits import default_stratum_label, select_split
+        from benchmark.stats_utils import (
+            append_to_results_ledger,
+            bootstrap_ci,
+            compare_paired_metrics,
+            holm_bonferroni,
+        )
+
         base = self.vlqa_samples if samples is None else samples
         if not base:
             logger.warning("Bỏ qua %s: không có mẫu đánh giá trong %s.", out_prefix, self.benchmark_dir)
             return
 
-        samples = base if n_samples <= 0 else base[:n_samples]
-        logger.info("=== %s: %d câu hỏi, đánh giá cấp văn bản ===", out_prefix, len(samples))
+        selected = select_split(base, split=split, dev_ratio=dev_ratio, seed=42)
+        eval_samples = selected if n_samples <= 0 else selected[:n_samples]
+        if not eval_samples:
+            logger.warning("Bỏ qua %s: tập '%s' rỗng.", out_prefix, split)
+            return
+
+        logger.info(
+            "=== %s [split=%s]: %d câu hỏi, đánh giá cấp văn bản (must_be_effective=%s) ===",
+            out_prefix,
+            split,
+            len(eval_samples),
+            must_be_effective if must_be_effective is not None else getattr(config, "MUST_BE_EFFECTIVE", False),
+        )
 
         from database.qdrant_client import QdrantClientWrapper
         from rag.es_retriever import LegalElasticsearchRetriever
         from rag.retriever import LegalHybridRetriever
-        from sentence_transformers import SentenceTransformer
 
         qdrant = QdrantClientWrapper(host=config.QDRANT_HOST, port=config.QDRANT_PORT)
         es = LegalElasticsearchRetriever(hosts=[config.ES_HOST], index_name=config.ES_INDEX_NAME)
         encoder = SentenceTransformer(config.BASE_MODEL_NAME, device=self.device)
-        retriever = LegalHybridRetriever(qdrant_wrapper=qdrant, es_retriever=es, encoder_model=encoder)
+
+        eff_reranker_name = (
+            reranker_model if reranker_model is not None else getattr(config, "RERANKER_MODEL", "")
+        )
+        retriever_no_ce = LegalHybridRetriever(
+            qdrant_wrapper=qdrant,
+            es_retriever=es,
+            encoder_model=encoder,
+            reranker_model="",
+        )
+        retriever_with_ce = (
+            LegalHybridRetriever(
+                qdrant_wrapper=qdrant,
+                es_retriever=es,
+                encoder_model=encoder,
+                reranker_model=eff_reranker_name,
+            )
+            if eff_reranker_name
+            else retriever_no_ce
+        )
+
+        eff_graph_mode = graph_mode or getattr(config, "GRAPH_EXP_MODE", "grounded_bridge_ce")
+        eff_temp_op = (
+            bool(use_temporal_operator)
+            if use_temporal_operator is not None
+            else bool(getattr(config, "TEMPORAL_OPERATOR", True))
+        )
+        eff_mbe = (
+            bool(must_be_effective)
+            if must_be_effective is not None
+            else bool(getattr(config, "MUST_BE_EFFECTIVE", False))
+        )
 
         ks = [1, 5, 10]
-        plan = [
-            ("Sparse-only (BM25)", "sparse_only", False),
-            ("Dense-only (MRL)", "dense_only", False),
-            ("Hybrid (RRF)", "hybrid", False),
-            ("Hybrid + Graph (Full)", "hybrid", True),
+        # Mỗi phần tử: (nhãn, mode, retriever_obj, retrieve_kwargs)
+        plan: List[Tuple[str, str, Any, Dict[str, Any]]] = [
+            ("Sparse-only (BM25)", "sparse_only", retriever_no_ce, {"must_be_effective": eff_mbe}),
+            ("Dense-only (MRL)", "dense_only", retriever_no_ce, {"must_be_effective": eff_mbe}),
+            (
+                "Hybrid (RRF)",
+                "hybrid",
+                retriever_no_ce,
+                {
+                    "must_be_effective": eff_mbe,
+                    "use_expansion": False,
+                    "use_temporal_operator": False,
+                },
+            ),
         ]
+        if eff_reranker_name:
+            plan.append(
+                (
+                    "Hybrid + Reranker",
+                    "hybrid",
+                    retriever_with_ce,
+                    {
+                        "must_be_effective": eff_mbe,
+                        "use_expansion": False,
+                        "use_temporal_operator": False,
+                    },
+                )
+            )
+        plan.append(
+            (
+                "Hybrid + Graph (Full)",
+                "hybrid",
+                retriever_with_ce,
+                {
+                    "must_be_effective": eff_mbe,
+                    "use_expansion": True,
+                    "graph_exp_mode": eff_graph_mode,
+                    "graph_exp_weight": graph_exp_weight,
+                    "use_temporal_operator": eff_temp_op,
+                },
+            )
+        )
 
-        rows, ndcg_vectors = [], {}
-        prev_ge = getattr(config, "GRAPH_EXPANSION", True)
-        try:
-            for label, mode, use_graph in plan:
-                config.GRAPH_EXPANSION = bool(use_graph)   # retriever đọc config, KHÔNG đọc os.environ
-                acc = {f"{p}@{k}": [] for p in ("Hit", "MRR", "NDCG", "MAP") for k in ks}
-                lats, ndcg10_vec = [], []
-                for s in samples:
-                    t0 = time.perf_counter()
-                    cands = retrieve_by_mode(retriever, s["query"], top_k=top_k_eval, mode=mode)
-                    lats.append((time.perf_counter() - t0) * 1000.0)
-                    m = evaluate_query(cands, s, ks, match_level="document")
-                    for k in ks:
-                        acc[f"Hit@{k}"].append(m.get(f"Hit@{k}", 0.0))
-                        acc[f"MRR@{k}"].append(m.get(f"MRR@{k}", 0.0))
-                        acc[f"NDCG@{k}"].append(m.get(f"NDCG@{k}", 0.0))
-                        acc[f"MAP@{k}"].append(m.get(f"MAP@{k}", 0.0))
-                    ndcg10_vec.append(m.get("NDCG@10", 0.0))
-                ndcg_vectors[label] = ndcg10_vec
-                p95 = float(np.percentile(lats, 95)) if lats else 0.0
-                row = {"Che_Do": label}
-                for p in ("Hit", "MRR", "NDCG", "MAP"):
-                    for k in ks:
-                        row[f"{p}@{k}"] = round(float(np.mean(acc[f"{p}@{k}"])), 4) if acc[f"{p}@{k}"] else 0.0
-                row["Latency_P95_ms"] = round(p95, 2)
-                row["SLA"] = "Đạt (<500ms)" if p95 < 500.0 else "Vượt ngưỡng"
-                rows.append(row)
-                logger.info("  %-24s Hit@10=%.4f NDCG@10=%.4f MAP@10=%.4f P95=%.1fms",
-                            label, row["Hit@10"], row["NDCG@10"], row["MAP@10"], p95)
-        finally:
-            config.GRAPH_EXPANSION = prev_ge
+        rows: List[Dict[str, Any]] = []
+        subgroup_rows: List[Dict[str, Any]] = []
+        per_query_records: List[Dict[str, Any]] = []
+        ndcg_vectors: Dict[str, List[float]] = {}
+        hit10_vectors: Dict[str, List[float]] = {}
+        comp10_vectors: Dict[str, List[float]] = {}
 
-        def _ttest(a_label, b_label):
-            a, b = ndcg_vectors.get(a_label, []), ndcg_vectors.get(b_label, [])
-            if len(a) == len(b) and len(a) >= 2 and not np.all(np.array(a) == np.array(b)):
-                _, p = stats.ttest_rel(a, b)
-                return float(p) if not np.isnan(p) else 1.0
-            return 1.0
-        sig_rows = [
-            {"So_Sanh": "Hybrid vs Dense-only", "p_value_NDCG@10": f"{_ttest('Hybrid (RRF)', 'Dense-only (MRL)'):.2e}"},
-            {"So_Sanh": "Hybrid+Graph vs Hybrid", "p_value_NDCG@10": f"{_ttest('Hybrid + Graph (Full)', 'Hybrid (RRF)'):.2e}"},
+        for label, mode, ret_obj, rkwargs in plan:
+            acc = {
+                f"{p}@{k}": []
+                for p in ("Hit", "MRR", "NDCG", "MAP", "Set_Recall", "Completeness")
+                for k in ks
+            }
+            sub_acc: Dict[str, Dict[str, List[float]]] = {}
+            lats: List[float] = []
+
+            for q_idx, s in enumerate(eval_samples):
+                t0 = time.perf_counter()
+                cands = retrieve_by_mode(ret_obj, s["query"], top_k=top_k_eval, mode=mode, **rkwargs)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                lats.append(dt_ms)
+
+                m = evaluate_query(cands, s, ks, match_level="document")
+                for k in ks:
+                    for p in ("Hit", "MRR", "NDCG", "MAP", "Set_Recall", "Completeness"):
+                        acc[f"{p}@{k}"].append(m.get(f"{p}@{k}", 0.0))
+
+                stratum = default_stratum_label(s)
+                if stratum not in sub_acc:
+                    sub_acc[stratum] = {"Hit@10": [], "NDCG@10": [], "Set_Recall@10": [], "Completeness@10": []}
+                sub_acc[stratum]["Hit@10"].append(m.get("Hit@10", 0.0))
+                sub_acc[stratum]["NDCG@10"].append(m.get("NDCG@10", 0.0))
+                sub_acc[stratum]["Set_Recall@10"].append(m.get("Set_Recall@10", 0.0))
+                sub_acc[stratum]["Completeness@10"].append(m.get("Completeness@10", 0.0))
+
+                per_query_records.append(
+                    {
+                        "mode": label,
+                        "query_idx": q_idx,
+                        "stratum": stratum,
+                        "Hit@10": m.get("Hit@10", 0.0),
+                        "MRR@10": m.get("MRR@10", 0.0),
+                        "NDCG@10": m.get("NDCG@10", 0.0),
+                        "Set_Recall@10": m.get("Set_Recall@10", 0.0),
+                        "Completeness@10": m.get("Completeness@10", 0.0),
+                        "latency_ms": round(dt_ms, 2),
+                        "top_docs": [c.get("doc_number", "") for c in cands[:5]],
+                    }
+                )
+
+            ndcg_vectors[label] = acc["NDCG@10"]
+            hit10_vectors[label] = acc["Hit@10"]
+            comp10_vectors[label] = acc["Completeness@10"]
+
+            p95 = float(np.percentile(lats, 95)) if lats else 0.0
+            _, nd_lo, nd_hi = bootstrap_ci(acc["NDCG@10"], seed=42)
+
+            row: Dict[str, Any] = {"Che_Do": label, "N": len(eval_samples)}
+            for p in ("Hit", "MRR", "NDCG", "MAP"):
+                for k in ks:
+                    row[f"{p}@{k}"] = round(float(np.mean(acc[f"{p}@{k}"])), 4) if acc[f"{p}@{k}"] else 0.0
+            row["Set_Recall@10"] = round(float(np.mean(acc["Set_Recall@10"])), 4)
+            row["Completeness@10"] = round(float(np.mean(acc["Completeness@10"])), 4)
+            row["NDCG10_CI95"] = f"[{nd_lo:.4f}, {nd_hi:.4f}]"
+            row["Latency_P95_ms"] = round(p95, 2)
+            row["SLA"] = "Đạt (<500ms)" if p95 < 500.0 else "Vượt ngưỡng"
+            rows.append(row)
+
+            for stratum, vals in sorted(sub_acc.items()):
+                subgroup_rows.append(
+                    {
+                        "Che_Do": label,
+                        "Nhom": stratum,
+                        "N": len(vals["NDCG@10"]),
+                        "Hit@10": round(float(np.mean(vals["Hit@10"])), 4),
+                        "NDCG@10": round(float(np.mean(vals["NDCG@10"])), 4),
+                        "Set_Recall@10": round(float(np.mean(vals["Set_Recall@10"])), 4),
+                        "Completeness@10": round(float(np.mean(vals["Completeness@10"])), 4),
+                    }
+                )
+
+            logger.info(
+                "  %-24s Hit@10=%.4f MRR@10=%.4f NDCG@10=%.4f SetRec@10=%.4f Comp@10=%.4f P95=%.1fms",
+                label,
+                row["Hit@10"],
+                row["MRR@10"],
+                row["NDCG@10"],
+                row["Set_Recall@10"],
+                row["Completeness@10"],
+                p95,
+            )
+
+        # Kiểm định thống kê phi tham số cho các cặp so sánh then chốt kèm hiệu chỉnh Holm-Bonferroni.
+        pairs_to_test: List[Tuple[str, str, str]] = [
+            ("Hybrid vs Dense-only", "Hybrid (RRF)", "Dense-only (MRL)"),
+            ("Hybrid+Graph vs Hybrid", "Hybrid + Graph (Full)", "Hybrid (RRF)"),
         ]
+        if eff_reranker_name:
+            pairs_to_test.append(("Hybrid+Reranker vs Hybrid", "Hybrid + Reranker", "Hybrid (RRF)"))
+            pairs_to_test.append(("Hybrid+Graph vs Hybrid+Reranker", "Hybrid + Graph (Full)", "Hybrid + Reranker"))
+
+        sig_rows: List[Dict[str, Any]] = []
+        raw_p_perms: List[float] = []
+        p_map_for_ledger: Dict[str, Tuple[float, float, float]] = {}
+        for title, sys_a, sys_b in pairs_to_test:
+            cmp_ndcg = compare_paired_metrics(sys_a, ndcg_vectors[sys_a], sys_b, ndcg_vectors[sys_b], seed=42)
+            cmp_hit = compare_paired_metrics(
+                sys_a, hit10_vectors[sys_a], sys_b, hit10_vectors[sys_b], is_binary=True, seed=42
+            )
+            cmp_comp = compare_paired_metrics(
+                sys_a, comp10_vectors[sys_a], sys_b, comp10_vectors[sys_b], is_binary=True, seed=42
+            )
+            raw_p_perms.append(float(cmp_ndcg["p_perm"]))
+            p_map_for_ledger[sys_a] = (
+                float(cmp_ndcg["p_perm"]),
+                float(cmp_ndcg["p_wilcoxon"]),
+                float(cmp_hit["p_mcnemar"] if cmp_hit["p_mcnemar"] is not None else 1.0),
+            )
+            sig_rows.append(
+                {
+                    "So_Sanh": title,
+                    "Delta_NDCG@10": cmp_ndcg["delta"],
+                    "Delta_CI95": cmp_ndcg["delta_ci95"],
+                    "p_perm_NDCG@10": f"{cmp_ndcg['p_perm']:.4e}",
+                    "p_wilcoxon_NDCG@10": f"{cmp_ndcg['p_wilcoxon']:.4e}",
+                    "p_mcnemar_Hit@10": f"{cmp_hit['p_mcnemar']:.4e}" if cmp_hit["p_mcnemar"] is not None else "",
+                    "p_mcnemar_Comp@10": f"{cmp_comp['p_mcnemar']:.4e}" if cmp_comp["p_mcnemar"] is not None else "",
+                }
+            )
+
+        holm_adj = holm_bonferroni(raw_p_perms)
+        for idx, adj_p in enumerate(holm_adj):
+            sig_rows[idx]["p_perm_Holm"] = f"{adj_p:.4e}"
 
         out_path.mkdir(parents=True, exist_ok=True)
         csv_file = out_path / f"{out_prefix}_external_numbers.csv"
         with open(csv_file, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+
         sig_file = out_path / f"{out_prefix}_significance.csv"
         with open(sig_file, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.DictWriter(f, fieldnames=["So_Sanh", "p_value_NDCG@10"]); w.writeheader(); w.writerows(sig_rows)
-        logger.info("✓ Đã lưu bảng số P4-VLQA: %s | %s", csv_file.resolve(), sig_file.resolve())
+            w = csv.DictWriter(f, fieldnames=list(sig_rows[0].keys()))
+            w.writeheader()
+            w.writerows(sig_rows)
 
+        sub_file = out_path / f"{out_prefix}_subgroups.csv"
+        if subgroup_rows:
+            with open(sub_file, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.DictWriter(f, fieldnames=list(subgroup_rows[0].keys()))
+                w.writeheader()
+                w.writerows(subgroup_rows)
 
-    def evaluate_graph_multihop(self, out_path: Path, n_samples: int = 0):
-        """4-mode graph ablation trên tập MULTIHOP (câu liên-văn-bản) — nơi graph-expansion
-        có đất thắng: gold = CẢ 2 văn bản (ground_truth_docs), nên tìm được doc thứ 2 qua
-        quan hệ đồ thị sẽ nâng NDCG/MAP. Dùng lại evaluate_rq_vlqa_external với samples khác."""
-        mh = (self.datasets.get("multihop_temporal", []) + self.datasets.get("multihop_reference", []))
-        self.evaluate_rq_vlqa_external(out_path, n_samples=n_samples, samples=mh, out_prefix="p4_multihop")
+        pq_file = out_path / f"{out_prefix}_per_query.jsonl"
+        with open(pq_file, "w", encoding="utf-8") as f:
+            for rec in per_query_records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    def evaluate_rq4_groundedness(self, out_path: Path):
-        """RQ4: Đánh giá độ trung thực RAG thật với LLM-as-a-Judge."""
-        logger.info("=== Đang thực thi RQ4: Đánh giá độ trung thực với LLM-as-a-Judge ===")
-        test_samples = self._eval_pool_samples[:50]
+        # Ghi nối tiếp vào sổ cái kết quả thống nhất `results_ledger.csv`.
+        ds_lbl = dataset_label or out_prefix
+        ledger_rows = []
+        for row in rows:
+            lbl = row["Che_Do"]
+            p_perm, p_wilc, p_mcn = p_map_for_ledger.get(lbl, ("", "", ""))
+            ledger_rows.append(
+                {
+                    "experiment": out_prefix,
+                    "dataset": ds_lbl,
+                    "split": split,
+                    "mode": lbl,
+                    "n_samples": row["N"],
+                    "must_be_effective": eff_mbe,
+                    "reranker": eff_reranker_name if ("Reranker" in lbl or "Graph" in lbl) else "",
+                    "graph_mode": eff_graph_mode if "Graph" in lbl else "",
+                    "temporal_operator": eff_temp_op if "Graph" in lbl else False,
+                    "Hit@1": row["Hit@1"],
+                    "Hit@5": row["Hit@5"],
+                    "Hit@10": row["Hit@10"],
+                    "MRR@10": row["MRR@10"],
+                    "NDCG@10": row["NDCG@10"],
+                    "MAP@10": row["MAP@10"],
+                    "Set_Recall@10": row["Set_Recall@10"],
+                    "Completeness@10": row["Completeness@10"],
+                    "Latency_P95_ms": row["Latency_P95_ms"],
+                    "NDCG10_CI95": row["NDCG10_CI95"],
+                    "p_perm_vs_base": f"{p_perm:.4e}" if isinstance(p_perm, float) else "",
+                    "p_wilcoxon_vs_base": f"{p_wilc:.4e}" if isinstance(p_wilc, float) else "",
+                    "p_mcnemar_hit10": f"{p_mcn:.4e}" if isinstance(p_mcn, float) else "",
+                    "notes": f"w_exp={graph_exp_weight if graph_exp_weight is not None else getattr(config, 'GRAPH_EXP_WEIGHT', 0.1)}",
+                }
+            )
+        ledger_file = append_to_results_ledger(ledger_rows, ledger_path=ledger_path)
+
+        logger.info(
+            "Đã lưu kết quả %s: %s | %s | ledger=%s",
+            out_prefix,
+            csv_file.resolve(),
+            sig_file.resolve(),
+            ledger_file.resolve(),
+        )
+
+    def evaluate_graph_multihop(
+        self,
+        out_path: Path,
+        n_samples: int = 0,
+        split: str = "all",
+        must_be_effective: Optional[bool] = None,
+        reranker_model: Optional[str] = None,
+        graph_mode: Optional[str] = None,
+        graph_exp_weight: Optional[float] = None,
+        use_temporal_operator: Optional[bool] = None,
+        ledger_path: Optional[Path] = None,
+    ):
+        """Đánh giá độc lập trên bộ Multi-hop (tách nhóm `temporal` và `reference`, không trộn VLQA)."""
+        mh_temp = [
+            {**s, "hop_type": s.get("hop_type") or "temporal"}
+            for s in self.datasets.get("multihop_temporal", [])
+        ]
+        mh_ref = [
+            {**s, "hop_type": s.get("hop_type") or "reference"}
+            for s in self.datasets.get("multihop_reference", [])
+        ]
+        mh = mh_temp + mh_ref
+        prefix = "p4_multihop" if split == "all" else f"p4_multihop_{split}"
+        self.evaluate_rq_vlqa_external(
+            out_path,
+            n_samples=n_samples,
+            samples=mh,
+            out_prefix=prefix,
+            split=split,
+            dev_ratio=0.25,
+            must_be_effective=must_be_effective,
+            reranker_model=reranker_model,
+            graph_mode=graph_mode,
+            graph_exp_weight=graph_exp_weight,
+            use_temporal_operator=use_temporal_operator,
+            ledger_path=ledger_path,
+            dataset_label="multihop",
+        )
+
+    def evaluate_rq4_groundedness(self, out_path: Path, n_samples: int = 50):
+        """RQ4: Đánh giá độ trung thực RAG thực tế bằng LegalGenerator + LLM-as-a-Judge.
+
+        Gọi trực tiếp `LegalGenerator.ask(...)` thay vì cắt thô 300 ký tự văn bản đầu vào.
+        Nếu không kết nối được LLM sinh câu trả lời, ghi rõ trạng thái thất bại thay vì
+        đánh giá nhầm văn bản thô gây méo điểm Answer_Relevance.
+        """
+        logger.info("=== Đang thực thi RQ4: Đánh giá độ trung thực với LegalGenerator + LLM-as-a-Judge ===")
+        test_samples = self._eval_pool_samples[:n_samples]
 
         from database.qdrant_client import QdrantClientWrapper
         from rag.es_retriever import LegalElasticsearchRetriever
+        from rag.generator import LegalGenerator
         from rag.retriever import LegalHybridRetriever
-        from sentence_transformers import SentenceTransformer
 
         qdrant = QdrantClientWrapper(host=config.QDRANT_HOST, port=config.QDRANT_PORT)
         es = LegalElasticsearchRetriever(hosts=[config.ES_HOST], index_name=config.ES_INDEX_NAME)
         encoder = SentenceTransformer(config.BASE_MODEL_NAME, device=self.device)
         retriever = LegalHybridRetriever(qdrant_wrapper=qdrant, es_retriever=es, encoder_model=encoder)
+        generator = LegalGenerator(retriever=retriever)
 
         judge = LegalLLMJudge()
         rag_outputs = []
+        failed_count = 0
 
         for s in test_samples:
-            cands = retriever.retrieve(s["query"], top_k=3)
-            # Sinh câu trả lời thật từ LLM Generator thay vì cắt 150 ký tự mô phỏng
-            ctx_text = "\n\n".join([f"[{c.get('doc_number')}] {c.get('content')}" for c in cands])
-            real_answer = judge.generate_legal_answer(query=s["query"], context=ctx_text) if hasattr(judge, "generate_legal_answer") else f"Căn cứ văn bản pháp luật: {cands[0].get('content', '')[:300]}"
-            rag_outputs.append({
-                "query": s["query"],
-                "answer": real_answer,
-                "retrieved_contexts": cands
-            })
+            cands = retriever.retrieve(s["query"], top_k=5)
+            real_answer = ""
+            gen_error = ""
+            try:
+                gen_res = generator.ask(s["query"], top_k=5)
+                if isinstance(gen_res, dict):
+                    real_answer = str(gen_res.get("answer") or "").strip()
+                    if gen_res.get("contexts"):
+                        cands = gen_res["contexts"]
+                else:
+                    real_answer = str(gen_res or "").strip()
+            except Exception as exc:
+                gen_error = str(exc)
+                failed_count += 1
+                logger.warning("RQ4: LegalGenerator lỗi ở câu hỏi '%s...': %s", s["query"][:60], exc)
+
+            if not real_answer:
+                failed_count += 1
+                real_answer = f"[GENERATION_UNAVAILABLE] {gen_error or 'Không nhận được phản hồi từ LLM Generator.'}"
+
+            rag_outputs.append(
+                {
+                    "query": s["query"],
+                    "answer": real_answer,
+                    "retrieved_contexts": cands,
+                    "generation_failed": bool(gen_error or real_answer.startswith("[GENERATION_UNAVAILABLE]")),
+                }
+            )
 
         summary_csv = out_path / "rq4_llm_judge_summary.csv"
         judge_detail_csv = out_path / "rq4_llm_judge_sample_details.csv"
         summary = judge.evaluate_benchmark_results(rag_outputs, output_csv=judge_detail_csv)
+        summary["Generation_Failed_Samples"] = failed_count
 
         with open(summary_csv, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=list(summary.keys()))
             w.writeheader()
             w.writerow(summary)
-        logger.info("✓ Đã lưu bảng tóm tắt RQ4 tại: %s", summary_csv.resolve())
+        logger.info("Đã lưu bảng tóm tắt RQ4 tại: %s (lỗi sinh: %d/%d)", summary_csv.resolve(), failed_count, len(test_samples))
 
     def run_all(self, output_dir: Path | str = BENCHMARK_RESULTS_DIR):
         out_path = Path(output_dir)
@@ -710,14 +1038,31 @@ class ScientificBenchmarkRunner:
         logger.info("✓ HOÀN TẤT TOÀN DIỆN 4 CÂU HỎI NGHIÊN CỨU (RQ1 - RQ4)!")
 
 
+def _parse_tri_bool(value: str) -> Optional[bool]:
+    v = str(value).strip().lower()
+    if v in ("1", "true", "yes"):
+        return True
+    if v in ("0", "false", "no"):
+        return False
+    return None
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Chạy bộ thực nghiệm RQ1–RQ4, VLQA và Multi-hop cho VietLawBERT.")
     parser.add_argument("--benchmark-dir", default=str(BENCHMARK_DIR))
     parser.add_argument("--checkpoint-path", default=None)
     parser.add_argument("--output-dir", default=str(BENCHMARK_RESULTS_DIR))
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--checkpoints-dir", default=str(CHECKPOINTS_DIR))
     parser.add_argument("--rq", choices=["1", "2", "3", "4", "vlqa", "graphmh", "all", "baselines"], default="all")
+    parser.add_argument("--split", choices=["all", "dev", "test"], default="all", help="Tập phân chia chống rò rỉ doc_number")
+    parser.add_argument("--n-samples", type=int, default=0, help="Giới hạn số câu đánh giá (0 = toàn bộ)")
+    parser.add_argument("--must-be-effective", choices=["auto", "0", "1"], default="auto")
+    parser.add_argument("--reranker", default=None, help="Tên mô hình Cross-Encoder (vd BAAI/bge-reranker-v2-m3)")
+    parser.add_argument("--graph-mode", choices=["grounded_bridge_ce", "weighted_rrf"], default=None)
+    parser.add_argument("--graph-weight", type=float, default=None, help="Trọng số điều tiết đóng góp của đồ thị w")
+    parser.add_argument("--temporal-op", choices=["auto", "0", "1"], default="auto")
+    parser.add_argument("--ledger-path", default=None, help="Đường dẫn tệp sổ cái results_ledger.csv")
     args = parser.parse_args()
 
     if args.rq == "baselines":
@@ -728,6 +1073,9 @@ def main():
 
     runner = ScientificBenchmarkRunner(benchmark_dir=args.benchmark_dir, model_path=args.checkpoint_path, device=args.device)
     out_p = Path(args.output_dir)
+    mbe = _parse_tri_bool(args.must_be_effective)
+    temp_op = _parse_tri_bool(args.temporal_op)
+    ledger_p = Path(args.ledger_path) if args.ledger_path else None
 
     if args.rq == "1":
         runner.evaluate_rq1_negative_mining(out_p)
@@ -736,11 +1084,34 @@ def main():
     elif args.rq == "3":
         runner.evaluate_rq3_latency_ablation(out_p)
     elif args.rq == "4":
-        runner.evaluate_rq4_groundedness(out_p)
+        runner.evaluate_rq4_groundedness(out_p, n_samples=args.n_samples or 50)
     elif args.rq == "vlqa":
-        runner.evaluate_rq_vlqa_external(out_p)
+        prefix = "p4_vlqa" if args.split == "all" else f"p4_vlqa_{args.split}"
+        runner.evaluate_rq_vlqa_external(
+            out_p,
+            n_samples=args.n_samples,
+            out_prefix=prefix,
+            split=args.split,
+            must_be_effective=mbe,
+            reranker_model=args.reranker,
+            graph_mode=args.graph_mode,
+            graph_exp_weight=args.graph_weight,
+            use_temporal_operator=temp_op,
+            ledger_path=ledger_p,
+            dataset_label="vlqa",
+        )
     elif args.rq == "graphmh":
-        runner.evaluate_graph_multihop(out_p)
+        runner.evaluate_graph_multihop(
+            out_p,
+            n_samples=args.n_samples,
+            split=args.split,
+            must_be_effective=mbe,
+            reranker_model=args.reranker,
+            graph_mode=args.graph_mode,
+            graph_exp_weight=args.graph_weight,
+            use_temporal_operator=temp_op,
+            ledger_path=ledger_p,
+        )
     else:
         runner.run_all(out_p)
 

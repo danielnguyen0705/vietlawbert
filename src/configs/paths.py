@@ -1,7 +1,12 @@
 """
-paths.py - Quản trị tập trung toàn bộ danh mục đường dẫn của VietLawBERT.
-Triệt tiêu hoàn toàn lỗi lệch thư mục gốc và chuẩn hóa phân vùng lưu trữ Big Data.
-Tương thích chéo hệ điều hành (Ubuntu, Windows Native, WSL2, Docker).
+Quản lý tập trung toàn bộ cây đường dẫn của dự án VietLawBERT (tương thích đa nền tảng).
+
+Vai trò trong kiến trúc:
+- Neo mọi đường dẫn theo `ROOT_DIR` (thư mục gốc repo) bằng `pathlib.Path` nên chạy
+  đồng nhất trên Linux, macOS, Windows Native, WSL2 và Docker mà không phụ thuộc cwd.
+- Thứ tự phân giải `DATA_STORAGE_ROOT`: biến môi trường `.env` (chỉ nhận nếu thư mục
+  cha thực sự tồn tại trên máy hiện tại) → `/mnt/data/vietlawbert_data` (nếu có) → `./data`.
+- Tự động khởi tạo an toàn các thư mục làm việc cần thiết qua `ensure_dirs()`.
 """
 
 from __future__ import annotations

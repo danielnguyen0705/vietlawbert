@@ -1,5 +1,9 @@
 """
-merge_artifacts.py - CLI hợp nhất các tệp retry/overlay vào artifact chuẩn (Canonical Artifact).
+Lệnh CLI hợp nhất tệp bản ghi cứu hộ (retry/overlay) vào tệp shard chính thức.
+
+Vai trò trong kiến trúc:
+- Bọc trực tiếp `artifacts.merge.main` sau khi thiết lập môi trường chuẩn hóa
+  để chạy nhất quán trên mọi hệ điều hành.
 """
 
 from __future__ import annotations

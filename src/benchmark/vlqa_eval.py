@@ -520,9 +520,14 @@ def _corpus_docnums_from_neo4j(client) -> Set[str]:
 
 def main():
     import argparse
+    from configs.config import config
+    from configs.paths import ROOT_DIR
+
+    # Phân giải mặc định đa nền tảng (Windows/macOS/Linux) theo VLQA_DIR trong .env hoặc thư mục VLQA cạnh repo.
+    default_vlqa_dir = Path(getattr(config, "VLQA_DIR", "") or (ROOT_DIR.parent / "VLQA"))
     parser = argparse.ArgumentParser(description="Đánh giá VLQA (drift-aware, 3 tầng)")
-    parser.add_argument("--vlqa", default="/home/dell/Desktop/VLQA/train.json")
-    parser.add_argument("--corpus", default="/home/dell/Desktop/VLQA/legal_corpus.json")
+    parser.add_argument("--vlqa", default=str(default_vlqa_dir / "train.json"))
+    parser.add_argument("--corpus", default=str(default_vlqa_dir / "legal_corpus.json"))
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--no-drift", action="store_true", help="Bỏ gắn cờ drift (không cần Neo4j)")

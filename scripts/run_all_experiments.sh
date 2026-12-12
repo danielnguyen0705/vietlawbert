@@ -96,19 +96,30 @@ if [ "$BUILD_DATA" = "1" ]; then
         exit 1
     fi
 
-    echo ">>> [PHA DỮ LIỆU 2b/4] Cổng ngữ liệu & Bất biến Lớp 1 (p1_gate_corpus, GATE_SOFT=${GATE_SOFT:-1})..."
-    if ! GATE_SOFT="${GATE_SOFT:-1}" python3 -u -m quality.corpus_audit.corpus_gate; then
-        echo "✗ Cổng p1_gate_corpus ĐỎ (GATE_SOFT=0) — DỪNG trước khi train để tránh phí GPU."
+    echo ">>> [PHA DỮ LIỆU 2b/4] Cổng ngữ liệu & Bất biến Lớp 1 (p1_gate_corpus, GATE_SOFT=${GATE_SOFT:-0})..."
+    if ! GATE_SOFT="${GATE_SOFT:-0}" python3 -u -m quality.corpus_audit.corpus_gate; then
+        echo "✗ Cổng p1_gate_corpus ĐỎ — DỪNG trước khi train để tránh phí GPU."
+        exit 1
+    fi
+
+    echo ">>> [PHA DỮ LIỆU 2c/4] Cổng đủ dữ liệu 4 CSDL (MongoDB/Neo4j/ES/Qdrant, chặn train trên kho thiếu)..."
+    if ! python3 -u -m quality.database_inspection --verify-ready --min-docs 150000 --min-chunks 1300000; then
+        echo "✗ Cổng 4 CSDL ĐỎ — DỪNG ngay trước khi tính Node2Vec/train để tránh lặp lại lỗi thiếu dữ liệu!"
         exit 1
     fi
 
     echo ">>> [PHA DỮ LIỆU 3/4] Nạp VLQA + đo độ phủ..."
     python3 -u -m tests._common.datasets.load_vlqa || true
 
-    echo ">>> [PHA DỮ LIỆU 4/4] Re-mine triplet SẠCH trên graph mới (xoá bản cũ stale)..."
-    rm -f "$PARQUET_FILE"
+    echo ">>> [PHA DỮ LIỆU 4/4] Tính lại Node2Vec 128d trên Neo4j mới & xóa triplet cũ..."
+    rm -f "$PARQUET_FILE" "outputs/artifacts/graph_embeddings_128d.parquet"
+    python3 -u -m training.compute_graph_embeddings --dim 128
 else
-    echo ">>> [PHA DỮ LIỆU] BỎ QUA (BUILD_DATA=0) — dùng graph/triplet sẵn có."
+    echo ">>> [PHA DỮ LIỆU] BỎ QUA (BUILD_DATA=0) — vẫn chạy cổng kiểm tra 4 CSDL trước khi train..."
+    if ! python3 -u -m quality.database_inspection --verify-ready --min-docs 150000 --min-chunks 1300000; then
+        echo "✗ CSDL hiện có chưa đủ văn bản — đặt BUILD_DATA=1 để dựng đủ 4 CSDL trước khi train!"
+        exit 1
+    fi
 fi
 
 # ==============================================================================
@@ -294,20 +305,57 @@ if [ ! -f "${TARGET_EVAL_MODEL}/vietlawbert_mrl.pt" ]; then
     fi
 fi
 
+RERANKER_NAME="${RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}"
+
 python3 -u -m benchmark.evaluate_rqs \
   --benchmark-dir "$BENCHMARK_DIR" \
   --checkpoint-path "$TARGET_EVAL_MODEL" \
   --output-dir "$RESULTS_DIR" \
   --device "$DEVICE" \
+  --reranker "$RERANKER_NAME" \
+  --graph-mode grounded_bridge_ce \
+  --graph-weight "${GRAPH_EXP_WEIGHT:-0.5}" \
+  --temporal-op 1 \
+  --must-be-effective 0 \
+  --split test \
   --rq "all"
 
-echo ">>> [BƯỚC 4b] Eval NGOẠI VLQA (Hit/MRR/NDCG/MAP@K + P95 + t-test ablation)..."
+echo ">>> [BƯỚC 4b] Eval NGOẠI VLQA v4 (Cross-Encoder + Grounded-Bridge CE + Temporal Op, tách dev/test chống rò rỉ)..."
 python3 -u -m benchmark.evaluate_rqs \
   --benchmark-dir "$BENCHMARK_DIR" \
   --checkpoint-path "$TARGET_EVAL_MODEL" \
   --output-dir "$RESULTS_DIR" \
   --device "$DEVICE" \
+  --reranker "$RERANKER_NAME" \
+  --graph-mode grounded_bridge_ce \
+  --graph-weight "${GRAPH_EXP_WEIGHT:-0.5}" \
+  --temporal-op 1 \
+  --must-be-effective 0 \
+  --split test \
   --rq vlqa || true
+
+echo ">>> [BƯỚC 4c] Eval MULTI-HOP (TEMPORAL + REFERENCE — tách riêng khỏi VLQA theo góp ý GVHD)..."
+python3 -u -m benchmark.evaluate_rqs \
+  --benchmark-dir "$BENCHMARK_DIR" \
+  --checkpoint-path "$TARGET_EVAL_MODEL" \
+  --output-dir "$RESULTS_DIR" \
+  --device "$DEVICE" \
+  --reranker "$RERANKER_NAME" \
+  --graph-mode grounded_bridge_ce \
+  --graph-weight "${GRAPH_EXP_WEIGHT:-0.5}" \
+  --temporal-op 1 \
+  --must-be-effective 0 \
+  --split test \
+  --rq graphmh || true
+
+echo ">>> [BƯỚC 4d] Cổng Phương án A (so sánh trực diện Cross-Encoder vs VietLawBERT fine-tuned trên cùng Top-50)..."
+python3 -u -m benchmark.rerank_gate \
+  --benchmark-dir "$BENCHMARK_DIR" \
+  --finetuned-ckpt "$TARGET_EVAL_MODEL" \
+  --ce-model "$RERANKER_NAME" \
+  --split test \
+  --output-dir "$RESULTS_DIR" \
+  --device "$DEVICE" || true
 
 echo "=================================================================="
 echo "✓ HOÀN TẤT 100% QUY TRÌNH THỰC NGHIỆM! CÁC BẢNG ĐIỂM ĐÃ SẴN SÀNG TẠI:"

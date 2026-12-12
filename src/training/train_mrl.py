@@ -1,7 +1,13 @@
 """
-training/train_mrl.py - Động cơ huấn luyện VietLawBERT với Hierarchy-Aware Matryoshka InfoNCE Loss.
-Hỗ trợ đầy đủ các mô hình Encoders & Seq2Seq.
-Tích hợp Validation Loop định kỳ và lưu trữ Checkpoint tối ưu nhất (Best Checkpoint Selection).
+Động cơ huấn luyện VietLawBERT-MRL với hàm mất mát Hierarchy-Aware Matryoshka InfoNCE.
+
+Vai trò trong kiến trúc:
+- Hỗ trợ đa kiến trúc Encoder (BGE-M3, PhoBERT, XLM-R...) và Seq2Seq Encoder (ViT5),
+  kết hợp chuẩn xác Mixed Precision (`bf16` trực tiếp hoặc `fp16` dùng `GradScaler` trên
+  master weights `fp32`), `DataLoader` tương thích Windows/macOS (`functools.partial`) và
+  ngưỡng dừng cứng `--max-steps`.
+- Chọn lọc nhãn phân cấp sạch (loại bỏ `CHUNG`, `CAN_CU`, `NaN`) và lưu checkpoint tối ưu
+  theo `Val MRR@10` tại lát cắt triển khai d=256.
 """
 
 from __future__ import annotations
@@ -118,8 +124,9 @@ class VietLawBERTMRL(nn.Module):
     ):
         super().__init__()
         model_kwargs = {}
-        if is_cuda:
-            model_kwargs["torch_dtype"] = torch.bfloat16 if (precision == "bf16" and torch.cuda.is_bf16_supported()) else (torch.float16 if precision == "fp16" else torch.float32)
+        if is_cuda and precision == "bf16" and torch.cuda.is_bf16_supported():
+            # Chỉ nạp thẳng bf16; với fp16 giữ master weights ở fp32 kết hợp autocast + GradScaler để tránh underflow/NaN.
+            model_kwargs["torch_dtype"] = torch.bfloat16
 
         self.model_config = AutoConfig.from_pretrained(base_model_name, trust_remote_code=True)
         self.is_seq2seq = getattr(self.model_config, "is_encoder_decoder", False)
@@ -137,6 +144,9 @@ class VietLawBERTMRL(nn.Module):
             except Exception:
                 self.encoder = AutoModel.from_pretrained(base_model_name, config=self.model_config, **model_kwargs)
             self.hidden_size = getattr(self.encoder.config, "hidden_size", 768)
+
+        # BGE-M3 dùng CLS pooling khi tiền huấn luyện; giữ đồng nhất để không phá không gian vector gốc.
+        self.use_cls_pooling = ("bge" in str(base_model_name).lower()) and (not self.is_seq2seq)
 
         if enable_checkpointing and hasattr(self.encoder, "gradient_checkpointing_enable"):
             try:
@@ -169,6 +179,9 @@ class VietLawBERTMRL(nn.Module):
         else:
             out = self.encoder(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
             last_hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+        # Đồng nhất cơ chế pooling với backbone gốc: BGE-M3 dùng CLS pooling, E5/PhoBERT dùng mean pooling.
+        if getattr(self, "use_cls_pooling", False):
+            return last_hidden[:, 0]
         return self._mean_pooling(last_hidden, attention_mask)
 
 
@@ -193,11 +206,14 @@ class TripletParquetDataset(Dataset):
         self.negatives = df[col_n].astype(str).tolist()
 
         if "hierarchy_label" in df.columns:
-            # Lọc nhãn rác (CHUNG 38% + CAN_CU 35% là 2 rổ vô nghĩa; nhãn tiêu-đề-cụt dài > 40 ký tự)
-            # → NaN → mã -1 → bị loại khỏi SupCon. Chỉ giữ nhãn phân cấp có nghĩa.
-            JUNK = {"CHUNG", "CAN_CU"}
-            lab = df["hierarchy_label"].astype(str)
-            lab = lab.where(~lab.isin(JUNK) & (lab.str.len() <= 40), other=None)
+            # Lọc nhãn rác (CHUNG/CAN_CU, NaN/None, hoặc tiêu đề cụt dài > 40 ký tự)
+            # thành mã -1 để loại khỏi SupCon; tránh NaN bị ép thành chuỗi "nan" tạo lớp giả.
+            JUNK = {"CHUNG", "CAN_CU", "NAN", "NONE", ""}
+            raw_lab = df["hierarchy_label"]
+            valid_mask = raw_lab.notna()
+            lab = raw_lab.astype(str).str.strip()
+            valid_mask = valid_mask & (~lab.str.upper().isin(JUNK)) & (lab.str.len() <= 40)
+            lab = lab.where(valid_mask, other=None)
             self.labels = lab.astype("category").cat.codes.tolist()
         else:
             self.labels = [-1] * len(self.anchors)
@@ -243,6 +259,7 @@ def save_checkpoint(model: VietLawBERTMRL, tokenizer: AutoTokenizer, out_dir: Pa
         json.dump({
             "hidden_size": model.hidden_size,
             "is_seq2seq": model.is_seq2seq,
+            "pooling_mode": "cls" if getattr(model, "use_cls_pooling", False) else "mean",
             "base_config": model.model_config.to_dict()
         }, f, indent=2)
 
@@ -269,32 +286,43 @@ def train(args):
     dims = args.matryoshka_dims or ([64, 128, 256, 512, 768] if model.hidden_size == 768 else [64, 128, 256, 512, 768, 1024])
     full_dataset = TripletParquetDataset(args.train_parquet, max_length=max_len, max_samples=args.max_samples)
 
-    # Chia Train (90%) và Validation (10%)
-    val_size = max(10, int(len(full_dataset) * 0.1))
+    # Chia Train (90%) và Validation (10%) an toàn với cả tập mẫu nhỏ khi chạy smoke test.
+    from functools import partial
+
+    val_size = min(max(1, int(len(full_dataset) * 0.1)), max(1, len(full_dataset) - 1))
     train_size = len(full_dataset) - val_size
     train_set, val_set = random_split(full_dataset, [train_size, val_size], generator=torch.Generator().manual_seed(42))
 
+    # Dùng functools.partial thay lambda để DataLoader(num_workers>0) pickle được trên Windows/macOS (spawn).
+    collate_fn = partial(collate_fn_triplets, tokenizer=tokenizer, max_len=max_len)
     train_loader = DataLoader(
-        train_set, batch_size=micro_batch, shuffle=True, drop_last=True,
+        train_set,
+        batch_size=micro_batch,
+        shuffle=True,
+        drop_last=(train_size >= micro_batch),
         num_workers=args.num_workers if not is_cpu else 0,
-        collate_fn=lambda b: collate_fn_triplets(b, tokenizer, max_len),
+        collate_fn=collate_fn,
     )
     val_loader = DataLoader(
-        val_set, batch_size=micro_batch, shuffle=False, drop_last=False,
+        val_set,
+        batch_size=micro_batch,
+        shuffle=False,
+        drop_last=False,
         num_workers=0,
-        collate_fn=lambda b: collate_fn_triplets(b, tokenizer, max_len),
+        collate_fn=collate_fn,
     )
 
     criterion = HierarchyAwareMatryoshkaLoss(matryoshka_dims=dims, temperature=args.tau, hierarchy_weight=args.hierarchy_weight, supcon_offset=args.supcon_offset)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
 
-    steps_per_epoch = len(train_loader) // accum_steps
+    steps_per_epoch = max(1, math.ceil(len(train_loader) / accum_steps))
     total_steps = args.max_steps if args.max_steps is not None else (steps_per_epoch * args.epochs)
-    scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=max(10, int(total_steps * 0.1)), num_training_steps=total_steps)
+    scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=max(10, int(total_steps * 0.1)), num_training_steps=max(1, total_steps))
 
-    amp_dtype = torch.bfloat16 if (args.precision == "bf16" and torch.cuda.is_bf16_supported()) else (torch.float16 if args.precision == "fp16" else torch.float32)
+    amp_dtype = torch.bfloat16 if (args.precision == "bf16" and torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else (torch.float16 if args.precision == "fp16" else torch.float32)
     use_amp = (not is_cpu) and (args.precision in ["bf16", "fp16"])
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
     out_dir = Path(args.output_dir)
     best_dir = out_dir / "best_model"
@@ -302,9 +330,13 @@ def train(args):
     eval_dim = min(256, model.hidden_size)   # chọn checkpoint theo MRR@10 ở lát triển khai d=256
 
     global_step = 0
+    stop_training = False
     for epoch in range(args.epochs):
+        if stop_training:
+            break
         model.train()
         epoch_loss = 0.0
+        batches_seen = 0
         optimizer.zero_grad()
 
         for step, (a_tok, p_tok, n_tok, labels) in enumerate(train_loader):
@@ -320,18 +352,25 @@ def train(args):
                 loss = criterion(model(**a_tok), model(**p_tok), model(**n_tok), hierarchy_labels=labels)
 
             loss = loss / accum_steps
-            loss.backward()
+            scaler.scale(loss).backward()
             epoch_loss += loss.item() * accum_steps
+            batches_seen += 1
 
             if (step + 1) % accum_steps == 0 or (step + 1) == len(train_loader):
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 scheduler.step()
                 optimizer.zero_grad()
                 global_step += 1
 
                 if global_step % args.logging_steps == 0:
                     logger.info("Epoch [%d/%d] | Step [%d/%d] | Train Loss: %.4f", epoch + 1, args.epochs, global_step, total_steps, loss.item() * accum_steps)
+
+                if args.max_steps is not None and global_step >= args.max_steps:
+                    stop_training = True
+                    break
 
         # Đánh giá Validation định kỳ sau mỗi epoch: chọn checkpoint theo MRR@10 (findings A2),
         # không còn lưu mù theo val-loss. Pool gold = chính các positive trong tập validation.
@@ -344,8 +383,13 @@ def train(args):
                 p_tok = {k: v.to(device) for k, v in p_tok.items()}
                 n_tok = {k: v.to(device) for k, v in n_tok.items()}
                 labels = labels.to(device)
-                a_rep, p_rep = model(**a_tok), model(**p_tok)
-                val_loss += criterion(a_rep, p_rep, model(**n_tok), hierarchy_labels=labels).item()
+                if use_amp:
+                    with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+                        a_rep, p_rep = model(**a_tok), model(**p_tok)
+                        val_loss += criterion(a_rep, p_rep, model(**n_tok), hierarchy_labels=labels).item()
+                else:
+                    a_rep, p_rep = model(**a_tok), model(**p_tok)
+                    val_loss += criterion(a_rep, p_rep, model(**n_tok), hierarchy_labels=labels).item()
                 a_reps.append(F.normalize(a_rep[:, :eval_dim], p=2, dim=-1).float().cpu().numpy())
                 p_reps.append(F.normalize(p_rep[:, :eval_dim], p=2, dim=-1).float().cpu().numpy())
 
@@ -354,7 +398,7 @@ def train(args):
         # gây hòa hạng nhẹ — chấp nhận được vì chỉ dùng để XẾP HẠNG checkpoint, không báo cáo.
         val_mrr = mrr_at_k(np.dot(np.vstack(a_reps), np.vstack(p_reps).T), k=10) if a_reps else 0.0
         logger.info("=== Epoch %d: Train Loss: %.4f | Val Loss: %.4f | Val MRR@10: %.4f ===",
-                    epoch + 1, epoch_loss / len(train_loader), avg_val_loss, val_mrr)
+                    epoch + 1, epoch_loss / max(1, batches_seen), avg_val_loss, val_mrr)
 
         if val_mrr > best_val_mrr:
             best_val_mrr = val_mrr

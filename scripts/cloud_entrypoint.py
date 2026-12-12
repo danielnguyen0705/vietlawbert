@@ -68,6 +68,8 @@ def run_phase_train():
 
     from training.train_mrl import train
 
+    has_cuda = torch.cuda.is_available()
+    use_bf16 = has_cuda and torch.cuda.is_bf16_supported()
     args = argparse.Namespace(
         train_parquet=str(TRIPLET_FILE),
         model_name=os.getenv("BASE_MODEL_NAME", config.BASE_MODEL_NAME),
@@ -78,26 +80,26 @@ def run_phase_train():
         freeze_layers=0,  # Mở khóa toàn bộ các tầng khi chạy trên Cloud GPU
         lr=float(os.getenv("LEARNING_RATE", 2e-5)),
         max_seq_length=int(getattr(config, "MAX_SEQ_LENGTH", 256)),
-        matryoshka_dims=[64, 128, 256, 512, 768, 1024],
+        matryoshka_dims=None,  # Để train_mrl tự điều chỉnh theo hidden_size thực tế (768d hoặc 1024d)
         tau=float(os.getenv("TEMPERATURE", 0.05)),
         hierarchy_weight=float(os.getenv("HIERARCHY_WEIGHT", 0.15)),
-        precision="bf16" if torch.cuda.is_bf16_supported() else "fp16",
-        device="cuda" if torch.cuda.is_available() else "cpu",
+        supcon_offset=int(os.getenv("SUPCON_OFFSET", 256)),
+        precision="bf16" if use_bf16 else ("fp16" if has_cuda else "fp32"),
+        device="cuda" if has_cuda else "cpu",
         max_steps=None,
         max_samples=None,
         logging_steps=25,
-        num_workers=2,
+        num_workers=2 if has_cuda else 0,
     )
     train(args)
 
-    # Đảm bảo trọng số best_model nằm ngay tại OUTPUT_MODEL_DIR
+    # Luôn ghi đè trọng số best_model ra gốc OUTPUT_MODEL_DIR để tránh đánh giá nhầm checkpoint cũ.
     best_sub = OUTPUT_MODEL_DIR / "best_model"
     if best_sub.exists() and (best_sub / "vietlawbert_mrl.pt").exists():
         import shutil
         for item in best_sub.iterdir():
-            target = OUTPUT_MODEL_DIR / item.name
-            if not target.exists():
-                shutil.copy2(item, target)
+            if item.is_file():
+                shutil.copy2(item, OUTPUT_MODEL_DIR / item.name)
         logger.info("✓ Đã đồng bộ trọng số Best Model ra gốc: %s", OUTPUT_MODEL_DIR)
 
     logger.info("✓ Hoàn thành Pha 2: Mô hình tối ưu đã lưu tại %s", OUTPUT_MODEL_DIR)
@@ -154,26 +156,35 @@ def run_phase_package_artifacts():
 
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     archive_name = f"vietlawbert_artifacts_{timestamp}.tar.gz"
-    archive_path = ROOT_DIR / archive_name
+    # Lưu gói nén trong outputs/ thay vì xả vào thư mục gốc repo.
+    archive_path = (ROOT_DIR / "outputs") / archive_name
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Chỉ đóng gói kết quả đánh giá và model đã huấn luyện; tuyệt đối không nén tệp VLQA bản quyền.
+    def _exclude_vlqa(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        name_low = tarinfo.name.lower()
+        if "vlqa" in name_low and name_low.endswith((".json", ".jsonl")):
+            return None
+        return tarinfo
 
     items_to_pack = [
         (RESULTS_DIR, "outputs/benchmark/results"),
         (OUTPUT_MODEL_DIR, "outputs/models/vietlawbert_mrl_final"),
-        (BENCH_DIR, "outputs/benchmark"),
+        (BENCH_DIR / "results_ledger.csv", "outputs/benchmark/results_ledger.csv"),
     ]
 
     with tarfile.open(archive_path, "w:gz") as tar:
         for src_path, arc_name in items_to_pack:
             if Path(src_path).exists():
-                tar.add(src_path, arcname=arc_name)
+                tar.add(src_path, arcname=arc_name, filter=_exclude_vlqa)
                 logger.info("  + Đã đóng gói: %s -> %s", src_path, arc_name)
 
     logger.info("✓ HOÀN TẤT ĐÓNG GÓI: %s", archive_path.resolve())
-    logger.info("Bạn có thể tải gói này về máy Dell G7 bằng lệnh:")
-    logger.info("  scp -P <PORT> <USER>@<IP>:%s ~/Desktop/", archive_path.resolve())
+    logger.info("Lệnh tải về máy cục bộ: scp -P <PORT> <USER>@<IP>:%s ./", archive_path.resolve())
 
 
 def main():
+    """Điều phối chạy lần lượt 5 pha trên máy chủ Cloud GPU."""
     parser = argparse.ArgumentParser(description="VietLawBERT Cloud GPU Master Orchestrator")
     parser.add_argument("--skip-train", action="store_true", help="Bỏ qua bước huấn luyện nếu đã có model")
     parser.add_argument("--skip-mine", action="store_true", help="Bỏ qua bước khai phá Triplet")
@@ -182,6 +193,7 @@ def main():
     args = parser.parse_args()
 
     start_time = time.time()
+    succeeded = False
     try:
         if not args.skip_mine:
             run_phase_mine_triplets(limit=args.triplet_limit, beta=args.beta)
@@ -190,11 +202,15 @@ def main():
         run_phase_benchmark_generation()
         run_phase_evaluation()
         run_phase_package_artifacts()
+        succeeded = True
     finally:
         total_min = (time.time() - start_time) / 60
         logger.info("=" * 70)
-        logger.info("TOÀN BỘ TIẾN TRÌNH CLOUD HOÀN TẤT TRONG: %.1f PHÚT", total_min)
-        logger.info("BẠN CÓ THỂ NGẮT / TẮT CLOUD GPU AN TOÀN!")
+        if succeeded:
+            logger.info("TOÀN BỘ TIẾN TRÌNH CLOUD HOÀN TẤT TRONG: %.1f PHÚT", total_min)
+            logger.info("BẠN CÓ THỂ NGẮT / TẮT CLOUD GPU AN TOÀN!")
+        else:
+            logger.error("TIẾN TRÌNH CLOUD DỪNG DO LỖI SAU %.1f PHÚT — KIỂM TRA LOG TRƯỚC KHI NGẮT GPU!", total_min)
         logger.info("=" * 70)
 
 

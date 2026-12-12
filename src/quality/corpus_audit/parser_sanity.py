@@ -257,7 +257,8 @@ def run(shards_dir: str, out_dir: str, ids_path: Optional[str] = None,
                 continue
             text = raw.get("full_text") or raw.get("text") or ""
             cs = raw.get("content_source") or "(null)"
-            resplit = parser._resplit_if_flat(text)
+            # Chuẩn hóa giống hệt parse_document() trước khi resplit để khớp 1:1 nhãn Điều nguồn và Điều parser.
+            resplit = parser._resplit_if_flat(parser._normalize_text(text))
             meta = {k: raw.get(k) for k in ("doc_id", "item_id", "doc_number", "title",
                     "effective_date", "status", "co_quan", "org")}
             chunks = parser.parse_document(text, meta)

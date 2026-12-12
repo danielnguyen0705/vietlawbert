@@ -75,3 +75,12 @@ vietlawbench_vlqa.jsonl
 
 graphify-out/
 docs/
+
+# Nhật ký chạy cloud GPU, cờ trạng thái và kết quả benchmark tạm
+box-evidence-*/
+MASTER_FAILED.flag*
+*.flag*
+.deepeval/
+scratchpad/
+outputs/benchmark/results_*/
+outputs/benchmark/splits/

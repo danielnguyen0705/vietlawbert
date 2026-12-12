@@ -1,6 +1,11 @@
 """
-canonical.py - Công cụ chuẩn hóa Artifacts và đóng gói dữ liệu nguyên tử.
-Tối ưu hóa khả năng nhận diện Shard linh hoạt và thẩm định tính toàn vẹn (Lineage Manifest).
+Tiện ích chuẩn hóa tệp artifact JSONL/Gzip và ghi nguyên tử cho pipeline VietLawBERT.
+
+Vai trò trong kiến trúc:
+- Đọc/ghi streaming `.jsonl` và `.jsonl.gz` bằng tệp tạm nguyên tử (`.tmp`) để tránh
+  hỏng tệp nếu tiến trình dừng đột ngột.
+- Tự động chọn đúng bản shard chính thức (ưu tiên `.rescued.jsonl.gz` thay bản gốc,
+  loại tệp cách ly `.quarantine`) và sinh bảng kê đối soát `artifact_manifest`.
 """
 
 from __future__ import annotations

@@ -1,5 +1,9 @@
 """
-ocr.py - CLI xử lý danh sách tài liệu quét (PDF Scan) trong phân vùng cách ly (Quarantine).
+Lệnh CLI chạy Tesseract OCR theo lô cho các văn bản PDF scan trong vùng cách ly.
+
+Vai trò trong kiến trúc:
+- Không đổi thư mục làm việc (`chdir_to_root=False`) để đường dẫn tương đối truyền
+  vào `--input-dir` giữ nguyên đúng ngữ cảnh người gọi, rồi ủy quyền `crawler.ocr_runner.main`.
 """
 
 from __future__ import annotations
@@ -12,8 +16,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from cli import bootstrap_cli_env
-# Khóa CWD về ROOT_DIR để các tiến trình cào con định vị chính xác scrapy.cfg
-bootstrap_cli_env(chdir_to_root=True)
+# Giữ nguyên CWD người gọi để đường dẫn tương đối truyền qua --input-dir không bị lệch.
+bootstrap_cli_env(chdir_to_root=False)
 
 from crawler.ocr_runner import main
 

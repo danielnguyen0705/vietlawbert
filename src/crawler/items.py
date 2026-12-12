@@ -1,6 +1,10 @@
 """
-items.py - Định nghĩa Schema dữ liệu Scrapy Item cho hệ thống VietLawBERT.
-Bảo toàn tính tương thích trường dữ liệu và chống lỗi tuần tự hóa JSON.
+Định nghĩa lược đồ dữ liệu Scrapy Item và các hằng trạng thái cho phân hệ thu thập VBPL.
+
+Vai trò trong kiến trúc:
+- Chuẩn hóa bộ trạng thái `HTMLStatus` (`VALID`, `OCR_PENDING`, `UPSTREAM_MISSING`, ...)
+  dùng xuyên suốt từ `LawSpider`, `ocr_runner` tới `CorpusIngestGate` và `build_hin_graph`.
+- Cung cấp hàm `to_clean_dict` bảo đảm dữ liệu tuần tự hóa sang JSONL sạch, không lỗi kiểu Enum.
 """
 
 from __future__ import annotations

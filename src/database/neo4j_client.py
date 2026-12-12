@@ -1,6 +1,11 @@
 """
-neo4j_client.py - Tầng điều phối kết nối Neo4j Bolt Driver trung tâm cho VietLawBERT.
-Bảo toàn giao dịch ACID, khởi tạo đầy đủ Schema Constraints (Article, Chunk, LawDocument) và xử lý Batch có Consume.
+Tầng điều phối kết nối Neo4j Bolt Driver trung tâm cho đồ thị HIN VietLawBERT.
+
+Vai trò trong kiến trúc:
+- Quản lý vòng đời kết nối Bolt Driver (pool 50 phiên, kiểm chứng kết nối lúc khởi tạo).
+- Khởi tạo các ràng buộc duy nhất và chỉ mục trên `LawDocument`, `Article`, `Chunk`.
+- Cung cấp hàm `execute_batch` ghi theo lô có tự kết nối lại khi gặp lỗi mạng tạm thời,
+  đồng thời đếm số bản ghi bị rớt (`last_dropped`) để quy trình gọi không đánh dấu checkpoint nhầm.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ class Neo4jClient:
     ):
         self.uri = uri or getattr(config, "NEO4J_URI", "bolt://localhost:7687")
         self.user = user or getattr(config, "NEO4J_USER", "neo4j")
-        self.password = password or getattr(config, "NEO4J_PASSWORD", "vietlawbert2026")
+        self.password = password if password is not None else getattr(config, "NEO4J_PASSWORD", "")
 
         self.driver: Driver = GraphDatabase.driver(
             self.uri,
@@ -69,10 +74,11 @@ class Neo4jClient:
         total = 0
         with self.driver.session() as session:
             while True:
-                c = session.run(
+                rec = session.run(
                     "MATCH (n) WITH n LIMIT $b DETACH DELETE n RETURN count(n) AS c",
                     b=batch_size,
-                ).single()["c"]
+                ).single()
+                c = int(rec["c"]) if rec is not None else 0
                 total += c
                 if c == 0:
                     break

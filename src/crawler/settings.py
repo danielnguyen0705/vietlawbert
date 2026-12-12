@@ -1,6 +1,10 @@
 """
-settings.py - Cấu hình Scrapy Engine cho hệ thống VietLawBERT (Kiến trúc v3 - Lightweight).
-Kích hoạt Disk-based Queue (JOBDIR) động, điều tiết tải luồng và tối ưu hóa tài nguyên RAM/CPU.
+Cấu hình lõi của Scrapy Engine và Playwright cho phân hệ thu thập VBPL (VietLawBERT).
+
+Vai trò trong kiến trúc:
+- Quy định độ đồng thời, thời gian trễ, chính sách thử lại, bộ lọc trùng lặp và tùy chọn
+  trình duyệt headless Chromium cho các trang Next.js Server Action của `vbpl.vn`.
+- Đọc tham số từ biến môi trường và ghi nhật ký crawler về `DAILY_LOGS_DIR/crawler.log`.
 """
 
 from __future__ import annotations

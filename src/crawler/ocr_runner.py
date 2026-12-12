@@ -1,7 +1,11 @@
 """
-ocr_runner.py - Bộ xử lý văn bản quét (PDF Scan Quarantine Batch Runner).
-Thực thi Tesseract OCR thực thụ theo lô (Batch Processing) đa luồng an toàn.
-Sử dụng đường dẫn tuyệt đối chuẩn hóa chống lỗi cross-mount point và hợp nhất nguyên tử.
+Bộ chạy OCR theo lô cho các văn bản PDF scan nằm trong vùng cách ly (Quarantine Batch Runner).
+
+Vai trò trong kiến trúc:
+- Đọc các bản ghi mang trạng thái `OCR_PENDING` từ shard cách ly, chuyển trang PDF sang
+  ảnh bằng PyMuPDF, chạy Tesseract OCR tiếng Việt, đo tỷ lệ vỡ chữ `ocr_broken_ratio`
+  rồi hợp nhất nguyên tử bản ghi khôi phục vào tệp `.rescued.jsonl.gz`.
+- Hỗ trợ lưu trạng thái `ocr_state.json` để tiếp tục an toàn nếu bị gián đoạn giữa chừng.
 """
 
 from __future__ import annotations

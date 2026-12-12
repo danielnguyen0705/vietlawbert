@@ -20,18 +20,30 @@ _INVALID = {"", "N/A", "NA", "UNKNOWN", "NONE", "NULL"}
 _LABEL_PREFIX = re.compile(r"^(?:số|sô|so|văn\s*bản|vb(?:\s*tạm\s*nhập)?|bản\s*nháp|ban\s*nhap|dự\s*thảo|du\s*thao)\b[\s:.\-]*", re.I)
 _TYPE_PREFIX  = re.compile(r"^(?:TT|NĐ|ND|QĐ|QD|NQ|CT|PL)\s+(?=\d)", re.I)
 _DRAFT_SUFFIX = re.compile(r"[\s.]*(?:\.sua|\.sửa|\.draft)\s*$", re.I)
+# Hậu tố rác do cán bộ nhập liệu VBPL gắn kèm số hiệu: "(1)", "(tạm nhập - chờ toàn văn)", "Lỗi", "vb tam thoi...".
+_PAREN_NOTE   = re.compile(
+    r"\s*\((?:\d+|[^)]*(?:tạm\s*nhập|tam\s*nhap|chờ\s*toàn\s*văn|cho\s*toan\s*van|nhập\s*nhầm|nhap\s*nham|lỗi|loi|trùng|trung)[^)]*)\)\s*$",
+    re.I,
+)
+_CLERK_SUFFIX = re.compile(
+    r"(?:\s*(?:vb\s*tam\s*thoi|tạm\s*thời\s*bị\s*nhập\s*nhầm).*|\s+(?:lỗi|loi))\s*$",
+    re.I,
+)
 _NO_NUMBER    = re.compile(r"không\s*số|khong\s*so", re.I)
 _DESC_MARKERS = re.compile(r"(kỳ\s*họp|về\s*việc|khóa\s*\d|bất\s*thường|phiên\s*họp)", re.I)
 
 
 def _preclean(raw: str) -> str:
-    """Bóc tiền tố nhãn ('Số:', 'số', 'VB tạm nhập', 'bản nháp'...), hậu tố nháp ('.sua'),
-    và tiền tố loại-văn-bản dư ('TT 14/...' -> '14/...'). KHÔNG đổi phần số hiệu thật."""
+    """Bóc tiền tố nhãn ('Số:', 'VB tạm nhập'...), hậu tố nháp/ghi chú cán bộ ('(1)',
+    '(tạm nhập...)', 'Lỗi', 'vb tam thoi...'), và tiền tố loại-văn-bản dư ('TT 14/...' -> '14/...').
+    KHÔNG đổi phần số hiệu thật."""
     s = str(raw or "").strip()
-    s = _DRAFT_SUFFIX.sub("", s)
     prev = None
-    while prev != s:                       # bóc lặp phòng nhiều tiền tố chồng
+    while prev != s:
         prev = s
+        s = _CLERK_SUFFIX.sub("", s).strip()
+        s = _PAREN_NOTE.sub("", s).strip()
+        s = _DRAFT_SUFFIX.sub("", s).strip()
         s = _LABEL_PREFIX.sub("", s).strip()
     s = _TYPE_PREFIX.sub("", s).strip()
     return s
@@ -39,7 +51,7 @@ def _preclean(raw: str) -> str:
 
 def classify_doc_number(raw: str):
     """Phân loại doc_number thô → (status, cleaned).
-    - VALID       : số hiệu hợp lệ (đã làm sạch) → dùng canonical.
+    - VALID       : số hiệu hợp lệ (đã làm sạch, cho phép Thông tư liên tịch đa bộ dài tới 65 ký tự).
     - NO_NUMBER   : văn bản THẬT nhưng không có số ('Không số') → KHÔNG gộp chung; caller cấp khóa thay thế.
     - CONTAMINATED: rò rỉ tiêu đề/mô tả kỳ họp hoặc không còn chữ số → cách ly, caller fallback.
     """
@@ -49,19 +61,21 @@ def classify_doc_number(raw: str):
     if _NO_NUMBER.search(s):
         return ("NO_NUMBER", "")
     cleaned = _preclean(s)
-    if (not re.search(r"\d", cleaned)) or _DESC_MARKERS.search(cleaned) or len(cleaned) > 40:
+    if (not re.search(r"\d", cleaned)) or _DESC_MARKERS.search(cleaned) or len(cleaned) > 65:
         return ("CONTAMINATED", cleaned)
     return ("VALID", cleaned)
 
 
 
 def normalize_doc_number(doc_number: str) -> str:
-    """Chuẩn hóa doc_number để so khớp/định danh: bỏ dấu, Đ→D, hoa, bỏ mọi khoảng trắng."""
+    """Chuẩn hóa doc_number để so khớp/định danh: bỏ dấu, Đ→D, hoa, bỏ khoảng trắng, đổi QĐ.UBND→QD-UBND."""
     s = _preclean(doc_number)
     s = unicodedata.normalize("NFKD", s).strip()
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.replace("Đ", "D").replace("đ", "d")
+    s = s.replace("Đ", "D").replace("đ", "d").replace("\u00d0", "D").replace("\u00f0", "d")
     s = re.sub(r"\s+", "", s).upper()
+    # Chuẩn hóa dấu chấm ngăn mã cơ quan (vd 18/2016/QD.UBND -> 18/2016/QD-UBND)
+    s = re.sub(r"(?<=[A-Z])\.(?=[A-Z])", "-", s)
     s = s.strip("'\"`.,;:()[]{}-")  # bỏ nháy/ký tự rác đầu-cuối (doc_number nguồn hay dính)
     return s
 
@@ -71,10 +85,37 @@ def _slug_of(norm: str) -> str:
     return re.sub(r"[^A-Z0-9]+", "-", norm or "").strip("-")
 
 
+# Mẫu số hiệu cơ quan TW DUY-NHẤT toàn quốc (khi KÈM NĂM 4 chữ số hoặc khóa QH\d+).
+# Lưu ý: số hiệu TW THIẾU NĂM (vd 581/QĐ-TTg, 25/NQ-CP, 16-TT/LB) đánh số lại hằng năm → phải tách!
+_RE_CENTRAL_UNIQUE = re.compile(
+    r"QH\s*K?\d|ND-CP|NQ-CP|HDBT|TTG|UBTVQH|HDTP|CTN|LCT|(^|[-/])TT(?:LT)?([-/]|$)|^\d+-[A-Z]{2,5}/[A-Z]"
+)
+_RE_FOUR_DIGIT_YEAR = re.compile(r"(?:19|20)\d{2}")
+_RE_QH_TERM = re.compile(r"QH\s*K?\d")
+
+
 def is_collision_prone(doc_number: str) -> bool:
-    """Số hiệu LẶP được (đánh lại theo năm) → cần phân biệt bằng version. Hiện gồm VBHN.
-    CHỈ nhóm này mới trộn ngày ký vào khóa; mọi số hiệu khác giữ id CŨ (tương thích ngược tuyệt đối)."""
-    return "VBHN" in (normalize_doc_number(doc_number) or "").upper()
+    """Trả True nếu số hiệu có khả năng LẶP giữa các văn bản khác nhau → PHẢI trộn ngày ký + cơ quan.
+
+    Gồm đủ 3 nhóm bắt buộc:
+    1. Văn bản hợp nhất (VBHN) và văn bản địa phương (UBND/HĐND — trùng giữa 63 tỉnh kể cả khi có năm).
+    2. Số hiệu không mang mẫu cơ quan Trung ương duy nhất.
+    3. Số hiệu Trung ương nhưng THIẾU năm 4 chữ số và không có khóa Quốc hội (vd 581/QĐ-TTg, 25/NQ-CP,
+       16-TT/LB — đánh số lại hằng năm, từng gây gộp mất ~1.234 văn bản TW thật).
+
+    Chỉ văn bản Trung ương CÓ NĂM 4 chữ số (hoặc khóa QH\\d+, vd 100/2019/NĐ-CP, 03/2015/TT-BYT,
+    70/2018/QH14) mới trả False → giữ nguyên ID slug-only để không phá cạnh Neo4j và đối soát VLQA.
+    """
+    n = (normalize_doc_number(doc_number) or "").upper()
+    if not n:
+        return False
+    if "VBHN" in n or "UBND" in n or "HDND" in n:
+        return True
+    if not _RE_CENTRAL_UNIQUE.search(n):
+        return True
+    if not _RE_FOUR_DIGIT_YEAR.search(n) and not _RE_QH_TERM.search(n):
+        return True
+    return False
 
 
 def canonical_doc_id(doc_number: str, sign_date: str = "", issuer: str = "") -> str:
@@ -164,8 +205,9 @@ def resolve_target_id(raw_target: str, crawlerid_to_docnum: dict, latest_version
 # Bậc hiệu lực pháp lý theo Luật Ban hành VBQPPL 2025 (1=cao nhất). Suy tất định từ ký hiệu doc_number.
 _RANK = {"Hiến pháp":1,"Luật/Nghị quyết Quốc hội":2,"Pháp lệnh/Nghị quyết UBTVQH":3,
          "Lệnh/Quyết định Chủ tịch nước":4,"Nghị định/Nghị quyết Chính phủ":5,
-         "Quyết định/Chỉ thị Thủ tướng":6,"Thông tư":7,"Văn bản hợp nhất":7,
-         "Văn bản địa phương":8,"Khác":9}
+         "Quyết định/Chỉ thị Thủ tướng":6,"Nghị quyết Hội đồng Thẩm phán TANDTC":7,
+         "Thông tư":8,"Văn bản hợp nhất":8,
+         "Văn bản địa phương":9,"Khác":10}
 
 # Tiêu đề (HÌNH THỨC) → bucket taxonomy, chỉ cho loại KHÔNG mơ hồ; khớp ở ĐẦU tiêu đề để
 # tránh bắt nhầm 'Luật' trong 'Nghị định quy định chi tiết Luật ...'.
@@ -189,9 +231,10 @@ def _classify_symbol(norm: str) -> str:
     s = (norm or "").upper()
     if not s:
         return "Khác"
-    if "UBTVQH" in s:                                           return "Pháp lệnh/Nghị quyết UBTVQH"
-    if re.search(r"QH\d+", s):                                  return "Luật/Nghị quyết Quốc hội"
-    if "UBND" in s or "HDND" in s or "-UB-" in s or re.search(r"[-/]UB$", s):
+    if "UBTVQH" in s or "TVQH" in s:                            return "Pháp lệnh/Nghị quyết UBTVQH"
+    if re.search(r"QH\s*K?\d+", s):                             return "Luật/Nghị quyết Quốc hội"  # QH13, QHK6 (khóa)
+    if "HDTP" in s:                                             return "Nghị quyết Hội đồng Thẩm phán TANDTC"
+    if "UBND" in s or "HDND" in s or "NDND" in s or "UNBD" in s or "HDDN" in s or "-UB-" in s or re.search(r"[-/]UB$", s):
                                                                 return "Văn bản địa phương"
     if "TTG" in s:                                              return "Quyết định/Chỉ thị Thủ tướng"
     if "ND-CP" in s or "NQ-CP" in s or "HDBT" in s:             return "Nghị định/Nghị quyết Chính phủ"
@@ -207,7 +250,7 @@ def doc_type_and_rank(doc_number: str, title: str = ""):
     (Hiến pháp/Luật/Pháp lệnh/Nghị định/Thông tư) — sửa các số hiệu cũ 58-L/CTN, 60-TC/...;
     (3) còn lại suy theo CẤP BAN HÀNH từ ký hiệu (địa phương/Thủ tướng/Chủ tịch nước/Chính phủ)."""
     norm = normalize_doc_number(doc_number)
-    if "VBHN" in norm.upper() or "hợp nhất" in (title or "").lower():
+    if "VBHN" in norm.upper() or "văn bản hợp nhất" in (title or "").lower():
         emb = _classify_symbol(norm.upper().replace("VBHN-", "").replace("VBHN", ""))
         return ("Văn bản hợp nhất", _RANK[emb] if emb != "Khác" else _RANK["Văn bản hợp nhất"])
     bt = _type_from_title(title)

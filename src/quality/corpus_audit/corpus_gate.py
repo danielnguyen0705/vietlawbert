@@ -136,7 +136,8 @@ def evaluate_record_gate(
     doc_cls, cleaned_num = classify_doc_number(doc_number)
     norm_num = normalize_doc_number(cleaned_num) if doc_cls == "VALID" else ""
     canon_id = compute_record_doc_id(record) if doc_cls == "VALID" else ""
-    is_vbhn = bool(norm_num and is_collision_prone(norm_num))
+    # Tách nhãn VBHN thật khỏi is_collision_prone (để QĐ-UBND địa phương không bị đếm nhầm thành VBHN).
+    is_vbhn = bool(norm_num and "VBHN" in norm_num.upper())
 
     if doc_cls == "VALID" and canon_id:
         eff_id = canon_id
@@ -152,21 +153,26 @@ def evaluate_record_gate(
     rescue_status = str(record.get("rescue_status") or "(null)")
 
     # Hỗ trợ cả dict đã rút gọn (có sẵn length, vi_ratio) lẫn bản ghi thô
+    text_for_vi = ""
     if "length" in record and ("vi_ratio" in record or record.get("html_raw") is None):
         length = int(record.get("length") or 0)
         vi_ratio = record.get("vi_ratio")
     else:
         full_text = str(record.get("full_text") or record.get("text") or "").strip()
         html_raw = str(record.get("html_raw") or "")
-        if full_text and "<" not in full_text:
+        # Kiểm thẻ HTML thực (`<[a-zA-Z!/]`) thay vì `"<" not in full_text` để tránh bắt nhầm "< 18 tuổi".
+        if full_text and not re.search(r"<[a-zA-Z!/]", full_text):
             length = len(full_text)
+            text_for_vi = full_text
             vi_ratio = compute_vi_ratio(full_text) if (html_raw or full_text) else None
         elif html_raw:
             plain = extract_plain_fast(html_raw)
             length = len(full_text) if full_text else len(plain)
+            text_for_vi = plain
             vi_ratio = compute_vi_ratio(plain)
         else:
             length = len(full_text)
+            text_for_vi = full_text
             vi_ratio = compute_vi_ratio(full_text) if full_text else None
 
     is_ocr_pending = (ocr_status == "OCR_PENDING") or (rescue_status == "OCR_PENDING")
@@ -177,6 +183,14 @@ def evaluate_record_gate(
         or vi_ratio is None
     )
     is_low_vi = (vi_ratio is not None) and (vi_ratio < min_vi_ratio)
+    # Ngoại lệ an toàn cho văn bản detail_html có phần điều khoản đầu tiếng Việt chuẩn
+    # nhưng phụ lục rất dài chứa bảng công thức hóa học / mã kỹ thuật / điều ước song ngữ
+    # (ví dụ NĐ 24/2026/NĐ-CP danh mục hóa chất IUPAC, QĐ 453/QĐ-CTN Công ước New York).
+    if is_low_vi and content_source == "detail_html" and text_for_vi:
+        head_3k = text_for_vi[:3000]
+        head_vi = max(compute_vi_ratio(text_for_vi[:1000]) or 0.0, compute_vi_ratio(head_3k) or 0.0)
+        if head_vi >= 0.15 and re.search(r"(?:Điều|ĐIỀU)\s+\d+", head_3k):
+            is_low_vi = False
 
     # Xác định lý do loại (ưu tiên báo cáo đúng bản chất nguồn rác để thống kê không chồng lấn)
     reject_reason: Optional[str] = None
@@ -192,8 +206,10 @@ def evaluate_record_gate(
         reject_reason = "contaminated_doc_number"
 
     passed = reject_reason is None
-    is_fallback_pdf_low_vi = (content_source == "fallback_pdf") and (
-        is_low_vi or is_ocr_pending or is_empty
+    is_fallback_pdf_low_vi = (
+        (content_source == "fallback_pdf")
+        and (doc_cls != "CONTAMINATED")
+        and (is_low_vi or is_ocr_pending or is_empty)
     )
 
     return {

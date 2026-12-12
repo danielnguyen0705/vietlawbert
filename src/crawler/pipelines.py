@@ -1,6 +1,11 @@
 """
-pipelines.py - Pipeline bóc tách bản đồ tri thức quan hệ pháp luật và lưu trữ Shard Staging.
-Chuẩn hóa Schema đồ thị (22 quan hệ HIN), Memoized Lazy Parsing đối sánh Jaccard và nén Shard cục bộ.
+Pipeline xử lý hậu-thu thập cho Scrapy: chuẩn hóa quan hệ pháp luật và ghi shard staging.
+
+Vai trò trong kiến trúc:
+- Ánh xạ các nhóm văn bản liên quan (lược đồ VBPL) sang hệ 22 quan hệ chuẩn hóa của đồ thị
+  HIN bằng từ điển tĩnh kết hợp dự phòng Jaccard theo ngữ cảnh HTML.
+- Đảm bảo tính nhất quán mã định danh (`doc_id`/`item_id`) và đóng gói bản ghi ra phân vùng
+  shard `.jsonl.gz` khi không dùng Feed Export mặc định của Scrapy.
 """
 
 from __future__ import annotations

@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# VIETLAWBERT: MASTER AUTONOMOUS EXPERIMENT HARNESS (13 BACKBONES)
-# Vị trí: /home/dell/Desktop/vietlawbert/auto_cloud_runner.sh
-# Flow: Chuẩn hóa môi trường Cloud -> Đồng bộ Code/Data -> Chạy Master Runner 
+# VIETLAWBERT: MASTER AUTONOMOUS EXPERIMENT HARNESS
+# Vị trí chuẩn: scripts/auto_cloud_runner.sh (độc lập hệ điều hành và vị trí clone)
+# Flow: Chuẩn hóa môi trường Cloud -> Đồng bộ Code/Data -> Chạy Master Runner
 #       -> Giám sát thời gian thực -> Tải toàn bộ Checkpoints & CSV -> Tự ngắt Cloud VM
 # ==============================================================================
 set -e
 
-# Hỗ trợ truyền tham số động: ./auto_cloud_runner.sh [IP] [PORT] [USER] [PASS]
-CLOUD_IP="${1:-171.247.156.183}"
-CLOUD_PORT="${2:-47812}"
-CLOUD_USER="${3:-ezycloudx-admin}"
-CLOUD_PASS="${4:-${CLOUD_PASS:-49135035}}"
+# Hỗ trợ truyền tham số động: ./scripts/auto_cloud_runner.sh <IP> <PORT> <USER> [PASS]
+# Tuyệt đối không hardcode IP hay mật khẩu trong mã nguồn.
+CLOUD_IP="${1:-${CLOUD_IP:-}}"
+CLOUD_PORT="${2:-${CLOUD_PORT:-22}}"
+CLOUD_USER="${3:-${CLOUD_USER:-root}}"
+CLOUD_PASS="${4:-${CLOUD_PASS:-}}"
+if [ -z "$CLOUD_IP" ]; then
+  echo "Cách dùng: $0 <CLOUD_IP> [PORT] [USER] [PASS] (hoặc đặt biến môi trường CLOUD_IP)." >&2
+  exit 1
+fi
 if [ -z "$CLOUD_PASS" ]; then
   read -r -s -p "Mat khau cloud (khong hien thi, KHONG commit vao file): " CLOUD_PASS
   echo
@@ -25,7 +30,8 @@ if command -v sshpass >/dev/null 2>&1 && [ -n "$CLOUD_PASS" ]; then
     && echo "    ✓ keyless sẵn sàng" || echo "    [!] ssh-copy-id lỗi — kiểm pass/port, hoặc sẽ bị hỏi mật khẩu từng lệnh."
 fi
 
-LOCAL_DIR="/home/dell/Desktop/vietlawbert"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_DIR="${LOCAL_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 # Tự động nhận diện nếu user là root thì đường dẫn là /root, còn lại là /home/user
 if [ "$CLOUD_USER" = "root" ]; then
   REMOTE_DIR="/root/vietlawbert"
@@ -79,9 +85,16 @@ rsync -avP -e "ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no" \
   --exclude "*.pdf" \
   ${LOCAL_DIR}/ ${REMOTE}:${REMOTE_DIR}/
 
-# 1a. ĐẨY SHARD CRAWL (1,7GB) lên box — crawl đã làm local, box bỏ qua cào, dùng shard này.
-#     Nội địa VN nên nhanh. LOCAL_SHARDS: nguồn shard trên laptop.
-LOCAL_SHARDS="${LOCAL_SHARDS:-/mnt/data/vietlawbert_data/raw_shards}"
+# 1a. ĐẨY SHARD CRAWL lên box — ưu tiên ${LOCAL_DIR}/data/raw_shards (đa nền tảng), có thể ghi đè qua LOCAL_SHARDS.
+if [ -z "${LOCAL_SHARDS:-}" ]; then
+  if [ -d "${LOCAL_DIR}/data/raw_shards" ]; then
+    LOCAL_SHARDS="${LOCAL_DIR}/data/raw_shards"
+  elif [ -d "/mnt/data/vietlawbert_data/raw_shards" ]; then
+    LOCAL_SHARDS="/mnt/data/vietlawbert_data/raw_shards"
+  else
+    LOCAL_SHARDS="${LOCAL_DIR}/data/raw_shards"
+  fi
+fi
 if [ -d "$LOCAL_SHARDS" ] && ls "$LOCAL_SHARDS"/*.gz >/dev/null 2>&1; then
   echo ">>> [1a] Đẩy $(ls "$LOCAL_SHARDS"/*.gz | wc -l) shard lên box (box sẽ bỏ qua cào)..."
   ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "mkdir -p ${REMOTE_DIR}/data/raw_shards"
@@ -228,9 +241,4 @@ echo "   Khi hoàn tất mọi việc, hãy vào Dashboard nhà cung cấp để
 echo "=================================================================="
 # (Nếu sau này muốn tự tắt máy thì chỉ cần bỏ dấu # ở dòng dưới)
 # ssh -p ${CLOUD_PORT} -o StrictHostKeyChecking=no ${REMOTE} "poweroff 2>/dev/null || true"
-
 echo -e "\a"
-echo "=================================================================="
-echo "✓ MÁY ẢO ĐÃ ĐƯỢC TẮT NGUỒN AN TOÀN."
-echo "⚠  LƯU Ý: Hãy kiểm tra bảng điều khiển máy ảo để xác nhận ngừng tính cước!"
-echo "=================================================================="

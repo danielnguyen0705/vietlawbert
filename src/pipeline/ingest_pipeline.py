@@ -1,6 +1,12 @@
 """
-ingest_pipeline.py - Luồng trung gian (Decoupled ETL Worker) xử lý từ Shard thô sang CSDL lai.
-Tối ưu hóa tài nguyên: Khống chế CPU Threads, Doc-level Resume, UUID RFC 4122 và Safe Attribute Parsing.
+Luồng ETL trung gian nạp dữ liệu từ shard thô vào cụm lưu trữ lai (MongoDB, Elasticsearch, Qdrant).
+
+Vai trò trong kiến trúc:
+- Tiền quét toàn kho bằng `CorpusIngestGate` để chọn bản sao chất lượng tốt nhất cho mỗi
+  mã văn bản định danh, bóc tách cấu trúc bằng `HybridASTParser`, mã hóa lát cắt MRL
+  (mặc định d=256) và ghi đồng bộ Elasticsearch trước Qdrant để tránh lệch kho khi chạy lại.
+- Hỗ trợ `--fresh` (xóa trắng CSDL lẫn tệp checkpoint cũ để nạp lại đúng từ đầu) và
+  `--no-qdrant` (chạy hoàn toàn trên CPU cho Pha A mà không cần GPU/Qdrant).
 """
 
 from __future__ import annotations
@@ -125,11 +131,14 @@ class IngestPipelineWorker:
 
         self.parser = HybridASTParser()
         self.corpus_gate = CorpusIngestGate()
-        self.qdrant = QdrantClientWrapper(host=self.qdrant_host, port=self.qdrant_port)
-        try:
-            self.qdrant.init_collection(collection_name=config.QDRANT_COLLECTION_NAME, vector_dim=self.vector_dim)
-        except Exception as init_err:
-            logger.warning("Sử dụng collection Qdrant hiện có: %s", init_err)
+        if self.no_qdrant:
+            self.qdrant = None
+        else:
+            self.qdrant = QdrantClientWrapper(host=self.qdrant_host, port=self.qdrant_port)
+            try:
+                self.qdrant.init_collection(collection_name=config.QDRANT_COLLECTION_NAME, vector_dim=self.vector_dim)
+            except Exception as init_err:
+                logger.warning("Sử dụng collection Qdrant hiện có: %s", init_err)
 
         self.es = LegalElasticsearchRetriever(hosts=[self.es_host], index_name=config.ES_INDEX_NAME)
 
@@ -395,6 +404,13 @@ class IngestPipelineWorker:
                 chunk_copy["embedding"] = embeddings[i][: self.vector_dim].tolist()
                 qdrant_payloads.append(chunk_copy)
 
+        # Nạp Elasticsearch trước Qdrant để nếu ES lỗi, doc_exists trên Qdrant không bị lệch khi chạy lại.
+        try:
+            self.es.bulk_index_chunks(chunks)
+        except Exception as es_err:
+            logger.error("Ngoại lệ khi nạp Elasticsearch: %s", es_err)
+            raise es_err
+
         if not self.no_qdrant:
             upserted = self.qdrant.upsert_batch(
                 records=qdrant_payloads,
@@ -403,14 +419,7 @@ class IngestPipelineWorker:
             if upserted == 0 and len(qdrant_payloads) > 0:
                 raise RuntimeError("Qdrant nạp thất bại toàn bộ batch. Dừng tiến trình để tránh lệch pha dữ liệu!")
 
-        try:
-            self.es.bulk_index_chunks(chunks)
-        except Exception as es_err:
-            logger.error("Ngoại lệ khi nạp Elasticsearch: %s", es_err)
-            raise es_err
-
         del qdrant_payloads, embeddings
-        gc.collect()
 
 
 def main():
@@ -434,20 +443,35 @@ def main():
     )
 
     if args.fresh:
-        logger.warning("--fresh: WIPE %sES [%s] trước khi nạp...",
-                       "" if args.no_qdrant else f"Qdrant [{config.QDRANT_COLLECTION_NAME}] + ", config.ES_INDEX_NAME)
-        if not args.no_qdrant:
-            try: worker.qdrant.client.delete_collection(config.QDRANT_COLLECTION_NAME)
-            except Exception as e: logger.info("Qdrant delete: %s", e)
-            worker.qdrant.init_collection()
-        try: worker.es.client.indices.delete(index=config.ES_INDEX_NAME, ignore_unavailable=True)
-        except Exception as e: logger.info("ES delete: %s", e)
+        logger.warning(
+            "--fresh: WIPE %sES [%s] và xóa checkpoint cũ trước khi nạp lại từ đầu...",
+            "" if args.no_qdrant else f"Qdrant [{config.QDRANT_COLLECTION_NAME}] + ",
+            config.ES_INDEX_NAME,
+        )
+        if not args.no_qdrant and worker.qdrant is not None:
+            try:
+                worker.qdrant.client.delete_collection(config.QDRANT_COLLECTION_NAME)
+            except Exception as e:
+                logger.info("Qdrant delete: %s", e)
+            worker.qdrant.init_collection(collection_name=config.QDRANT_COLLECTION_NAME, vector_dim=args.dim)
+        try:
+            worker.es.client.indices.delete(index=config.ES_INDEX_NAME, ignore_unavailable=True)
+        except Exception as e:
+            logger.info("ES delete: %s", e)
         worker.es._ensure_index_and_analyzer()
         if worker.mongo is not None:
-            try: worker.mongo.wipe()
-            except Exception as e: logger.info("Mongo wipe: %s", e)
+            try:
+                worker.mongo.wipe()
+            except Exception as e:
+                logger.info("Mongo wipe: %s", e)
+        # Bắt buộc xóa checkpoint cũ khi --fresh, nếu không vòng lặp phía dưới sẽ bỏ qua mọi shard và để kho rỗng.
+        if CHECKPOINT_FILE.exists():
+            try:
+                CHECKPOINT_FILE.unlink()
+            except Exception as e:
+                logger.warning("Không xóa được checkpoint cũ %s: %s", CHECKPOINT_FILE, e)
 
-    completed_shards = load_checkpoint()
+    completed_shards = set() if args.fresh else load_checkpoint()
     p = Path(args.shard_path)
 
     if p.is_dir():

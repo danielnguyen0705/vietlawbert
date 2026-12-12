@@ -1,7 +1,10 @@
 """
-main.py - Cổng điều phối quy trình hợp nhất VietLawBERT (Unified CLI Gateway).
-Chuẩn hóa các tác vụ quản trị hạ tầng, điều phối phân đoạn, huấn luyện và kiểm thử RAG.
-Hỗ trợ Real-time Unbuffered Logging, CPU Thread Throttling và tương thích 100% Cloud GPU.
+Cổng điều phối CLI hợp nhất của dự án VietLawBERT (Unified Pipeline Gateway).
+
+Cho phép chạy từng phân đoạn hoặc toàn trình hệ thống (kiểm tra hạ tầng Docker,
+cào dữ liệu phân đoạn, nạp Qdrant/Elasticsearch/MongoDB, dựng đồ thị HIN Neo4j,
+huấn luyện VietLawBERT-MRL, đánh giá khoa học RQ1–RQ4 và hỏi đáp RAG trực tiếp).
+Tương thích đa nền tảng (Linux, macOS Apple Silicon `mps`, Windows) với ép mã hóa UTF-8.
 """
 
 from __future__ import annotations
@@ -139,6 +142,14 @@ def cmd_crawl(total_docs: int = 160660, concurrency: int = getattr(config, "CRAW
             "--defer-ocr",
         ],
         f"Thu thập dữ liệu phân đoạn ({total_docs:,} văn bản)",
+    )
+
+
+def cmd_rescue(mode: str = "all", scope: str = "central") -> bool:
+    """Chạy phân hệ cứu hộ ngữ liệu hợp nhất (`cli.rescue`): PDF VBPL + Cổng Chính phủ + Shard Overlay."""
+    return run_subcommand(
+        [sys.executable, "-u", "-m", "cli.rescue", "--mode", mode, "--scope", scope],
+        f"Cứu hộ ngữ liệu & dựng shard overlay (mode={mode}, scope={scope})",
     )
 
 
@@ -428,12 +439,12 @@ def main():
     parser = argparse.ArgumentParser(description="VietLawBERT Master Pipeline Gateway")
     parser.add_argument(
         "--phase",
-        choices=["check", "crawl", "ingest", "graph", "build-data", "train", "benchmark", "post-ingest", "all"],
+        choices=["check", "crawl", "rescue", "ingest", "graph", "build-data", "train", "benchmark", "post-ingest", "all"],
         help="Thực thi phân đoạn quy trình tương ứng",
     )
     parser.add_argument("--ask", type=str, help="Kiểm thử truy vấn hỏi đáp RAG trực tiếp")
     parser.add_argument("--top-k", type=int, default=3, help="Số lượng căn cứ trích xuất khi hỏi đáp")
-    parser.add_argument("--device", default=config.EMBED_DEVICE, choices=["cpu", "cuda"], help="Thiết bị tính toán")
+    parser.add_argument("--device", default=config.EMBED_DEVICE, choices=["cpu", "cuda", "mps"], help="Thiết bị tính toán (cpu, cuda, mps)")
     parser.add_argument("--batch-size", type=int, default=config.EMBED_BATCH_SIZE, help="Kích thước lô tính toán")
     parser.add_argument("--epochs", type=int, default=3, help="Số epoch huấn luyện mô hình MRL")
     parser.add_argument("--freeze-layers", type=int, default=0, help="Số tầng đóng băng (0 = mở toàn bộ)")
@@ -452,6 +463,8 @@ def main():
         ok = cmd_check_infrastructure()
     elif args.phase == "crawl":
         ok = cmd_crawl(total_docs=args.total_docs)
+    elif args.phase == "rescue":
+        ok = cmd_rescue()
     elif args.phase == "ingest":
         ok = cmd_ingest(batch_size=args.batch_size, device=args.device)
     elif args.phase == "graph":

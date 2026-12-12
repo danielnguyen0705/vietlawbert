@@ -244,3 +244,51 @@ def test_corpus_ingest_gate_primed_chon_ban_nguon_tot_nhat():
     assert ok_html is True and r_html == "ok"
     assert gate.counts["accepted"] == 1
     assert gate.counts["skipped:superseded_by_better_copy"] == 1
+
+
+def test_evaluate_record_gate_keeps_vietnamese_decree_with_large_chemical_appendix():
+    """Văn bản detail_html có phần Điều đầu tiếng Việt chuẩn + phụ lục hóa chất/tiếng Anh rất dài phải ĐẠT;
+    nhưng bản dịch toàn tiếng Anh hoặc fallback_html mất dấu vẫn phải bị chặn."""
+    chem_appendix = " | ".join(["Perchloric acid 7601-90-3 HClO4 N-pentyl-isopentyl phthalate"] * 400)
+    vn_body = (
+        "CHÍNH PHỦ — CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM — Độc lập - Tự do - Hạnh phúc.\n"
+        "NGHỊ ĐỊNH quy định các danh mục hóa chất thuộc phạm vi điều chỉnh của Luật Hóa chất.\n"
+        "Điều 1. Phạm vi điều chỉnh và đối tượng áp dụng quy định các danh mục hóa chất thuộc phạm vi quản lý nhà nước trên toàn lãnh thổ Việt Nam.\n"
+        "Điều 2. Tổ chức, cá nhân hoạt động sản xuất, kinh doanh, xuất nhập khẩu, vận chuyển và sử dụng hóa chất nguy hiểm phải tuân thủ đầy đủ quy định pháp luật hiện hành.\n"
+        "Điều 3. Bộ Công Thương chủ trì, phối hợp với các bộ, cơ quan ngang bộ và Ủy ban nhân dân các tỉnh, thành phố trực thuộc trung ương hướng dẫn và tổ chức thực hiện.\n"
+        "Điều 4. Nghị định này có hiệu lực thi hành kể từ ngày ký ban hành; các quy định trước đây trái với Nghị định này đều bị bãi bỏ.\n"
+        "PHỤ LỤC DANH MỤC HÓA CHẤT KÈM THEO NGHỊ ĐỊNH:\n"
+    )
+    decree_with_chem = {
+        "doc_id": "syn_chem_1",
+        "doc_number": "24/2099/NĐ-CP",
+        "content_source": "detail_html",
+        "html_status": "VALID",
+        "full_text": vn_body + chem_appendix,
+    }
+    ev_chem = evaluate_record_gate(decree_with_chem)
+    assert ev_chem["passed"] is True
+    assert ev_chem["reject_reason"] is None
+
+    english_only = {
+        "doc_id": "syn_en_1",
+        "doc_number": "82/2099/QĐ-BTC",
+        "content_source": "detail_html",
+        "html_status": "VALID",
+        "full_text": "Article 1. Decision on issuing the list of technical standards and international customs tariff codes. " + chem_appendix[:500],
+    }
+    ev_en = evaluate_record_gate(english_only)
+    assert ev_en["passed"] is False
+    assert ev_en["reject_reason"] == "below_vi_threshold"
+
+    broken_fallback = {
+        "doc_id": "syn_fb_1",
+        "doc_number": "01/2099/QĐ-UBND",
+        "content_source": "fallback_html",
+        "html_status": "VALID",
+        "full_text": decree_with_chem["full_text"],
+    }
+    ev_fb = evaluate_record_gate(broken_fallback)
+    assert ev_fb["passed"] is False
+    assert ev_fb["reject_reason"] == "below_vi_threshold"
+

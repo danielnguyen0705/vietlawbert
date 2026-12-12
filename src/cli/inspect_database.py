@@ -1,7 +1,10 @@
 """
-inspect_database.py - CLI kiểm tra trạng thái sức khỏe toàn diện của 5 dịch vụ CSDL lai.
-Bao gồm: MongoDB, Neo4j (HIN Graph 22 quan hệ), Qdrant (Dense 256d), Elasticsearch và Redis Cache.
-Hỗ trợ xuất định dạng bảng terminal hoặc JSON phục vụ tích hợp CI/CD.
+Lệnh CLI kiểm tra sức khỏe 5 cơ sở dữ liệu trong hạ tầng lưu trữ lai VietLawBERT.
+
+Vai trò trong kiến trúc:
+- Kết nối nhanh tới MongoDB, Neo4j, Qdrant, Elasticsearch và Redis để báo cáo
+  trạng thái hoạt động, số lượng bản ghi/nút/vector và lỗi kết nối (nếu có).
+- Hỗ trợ xuất bảng văn bản trên terminal hoặc JSON (`--json`) phục vụ kiểm thử tự động.
 """
 
 from __future__ import annotations
@@ -9,18 +12,17 @@ from __future__ import annotations
 import sys
 import json
 import argparse
-import logging
-from configs.logging_config import get_subsystem_logger
 from pathlib import Path
 from typing import Dict, Any
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+SRC_DIR = Path(__file__).resolve().parent.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 from cli import bootstrap_cli_env
 bootstrap_cli_env()
 
+from configs.logging_config import get_subsystem_logger
 from configs.config import config
 
 logger = get_subsystem_logger("cli", "inspect_database")

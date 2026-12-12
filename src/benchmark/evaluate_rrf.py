@@ -1,7 +1,16 @@
 """
-benchmark/evaluate_rrf.py - Bộ công cụ đánh giá thực nghiệm động cơ truy xuất lai (Hybrid RRF).
-Khắc phục triệt để lỗi so khớp tiền tố, chuẩn hóa đối soát Khoản/Điểm và Target Deduplication.
-Đảm bảo NDCG@K, MRR@K và Evidence Coverage phản ánh 100% sự thật khoa học.
+Bộ công cụ đánh giá chuẩn xác các chỉ số truy xuất thông tin pháp lý (IR Evaluation).
+
+Tệp chịu trách nhiệm đối soát ứng viên truy xuất với nhãn chuẩn (ground truth) ở 3 mức
+độ hạt (`clause`, `article`, `document`) và tính toán trọn bộ chỉ số:
+- `Hit@K`, `MRR@K`, `NDCG@K`, `MAP@K` (có Target Deduplication đảm bảo DCG <= IDCG).
+- `Set_Recall@K`: tỷ lệ căn cứ pháp lý duy nhất tìm thấy trong Top-K.
+- `Completeness@K`: bằng 1.0 chỉ khi tìm đủ toàn bộ căn cứ gold trong Top-K (đo năng lực đa bước).
+- `Evidence_Coverage`: độ phủ căn cứ trên toàn bộ danh sách ứng viên trả về.
+
+Điểm sửa quan trọng: đối soát số hiệu văn bản sử dụng so khớp chính xác sau chuẩn hóa
+`normalize_doc_number` thay vì phép chứa chuỗi con, loại bỏ triệt để dương tính giả
+kiểu '15/2020/nđ-cp' khớp nhầm với '115/2020/nđ-cp'.
 """
 
 from __future__ import annotations
@@ -30,8 +39,26 @@ def extract_doc_number_from_text(text: Optional[str]) -> str:
     return ""
 
 
+def canonical_doc_number(text: Optional[str]) -> str:
+    """Chuẩn hóa số hiệu văn bản về dạng chính tắc duy nhất để đối soát chính xác tuyệt đối."""
+    if not text:
+        return ""
+    raw = str(text).strip()
+    if not raw or raw.lower() in ("n/a", "none", "null"):
+        return ""
+    try:
+        from configs.global_id import normalize_doc_number
+
+        norm = normalize_doc_number(raw)
+        if norm and norm.upper() != "N/A":
+            return norm.lower()
+    except Exception:
+        pass
+    return re.sub(r"\s+", "", raw).lower()
+
+
 def normalize_legal_identifier(text: Optional[str]) -> str:
-    """Chuẩn hóa số hiệu văn bản và số Điều để đối soát chính xác."""
+    """Chuẩn hóa chuỗi định danh văn bản / Điều / Khoản phục vụ đối soát."""
     if not text:
         return ""
     norm = text.strip().lower()
@@ -90,18 +117,18 @@ def is_ground_truth_match(
             or ""
         )
 
-    cand_doc = normalize_legal_identifier(str(cand_doc_raw))
+    cand_doc = canonical_doc_number(str(cand_doc_raw))
     cand_art_str = candidate.get("hierarchy_path") or candidate.get("article") or candidate.get("content") or ""
     cand_art = normalize_legal_identifier(str(cand_art_str))
 
-    target_doc = normalize_legal_identifier(gt_doc_num)
+    target_doc = canonical_doc_number(gt_doc_num)
     target_art = normalize_legal_identifier(gt_article)
 
-    # Khắc phục rò rỉ: nếu target rỗng hoặc n/a thì không được tính là khớp
+    # Đối soát chính xác tuyệt đối sau chuẩn hóa (không dùng `in` để chặn lỗi '15/2020' khớp '115/2020').
     if not target_doc or target_doc == "n/a" or not cand_doc:
         doc_matched = False
     else:
-        doc_matched = (target_doc == cand_doc) or (target_doc in cand_doc) or (cand_doc in target_doc)
+        doc_matched = (target_doc == cand_doc)
 
     if not target_art or target_art == "điều khoản liên quan":
         art_matched = False
@@ -153,26 +180,30 @@ def evaluate_query(
             "chunk_id": gt_chunk_id
         })
 
-    # Nếu câu hỏi không có ground-truth hợp lệ, trả về 0 toàn bộ để không inflate điểm
+    # Nếu câu hỏi không có ground-truth hợp lệ, trả về 0 toàn bộ để không làm phình điểm.
     if not target_targets:
         return {
             **{f"Hit@{k}": 0.0 for k in k_thresholds},
             **{f"MRR@{k}": 0.0 for k in k_thresholds},
             **{f"NDCG@{k}": 0.0 for k in k_thresholds},
             **{f"MAP@{k}": 0.0 for k in k_thresholds},
+            **{f"Set_Recall@{k}": 0.0 for k in k_thresholds},
+            **{f"Completeness@{k}": 0.0 for k in k_thresholds},
             "Evidence_Coverage": 0.0,
-            "is_valid_query": False
+            "is_valid_query": False,
         }
 
     num_candidates = len(ranked_candidates)
     relevance_vector = [0] * num_candidates
     first_hit_rank: Optional[int] = None
     matched_targets: Set[int] = set()
+    # Lưu hạng xuất hiện đầu tiên của từng target duy nhất để tính Set-Recall@K và Completeness@K chính xác.
+    target_first_rank: Dict[int, int] = {}
 
     for idx, cand in enumerate(ranked_candidates):
         rank = idx + 1
         for t_idx, target in enumerate(target_targets):
-            # Target Deduplication: nếu target này đã được chunk xếp trước thỏa mãn, không tính trùng
+            # Target Deduplication: mỗi target chỉ được tính điểm 1 lần ở vị trí cao nhất.
             if t_idx in matched_targets:
                 continue
             if is_ground_truth_match(
@@ -180,14 +211,16 @@ def evaluate_query(
                 gt_doc_num=target["doc_number"],
                 gt_article=target["article"],
                 gt_chunk_id=target["chunk_id"],
-                match_level=match_level
+                match_level=match_level,
             ):
                 matched_targets.add(t_idx)
+                target_first_rank[t_idx] = rank
                 relevance_vector[idx] = 1
                 if first_hit_rank is None:
                     first_hit_rank = rank
                 break
 
+    total_targets = len(target_targets)
     query_metrics: Dict[str, Any] = {"is_valid_query": True}
     for k in k_thresholds:
         sub_rel = relevance_vector[:k]
@@ -199,7 +232,7 @@ def evaluate_query(
             query_metrics[f"MRR@{k}"] = 0.0
 
         dcg = sum(rel / math.log2(idx + 2) for idx, rel in enumerate(sub_rel))
-        num_relevant = min(len(target_targets), k)
+        num_relevant = min(total_targets, k)
         idcg = sum(1.0 / math.log2(idx + 2) for idx in range(num_relevant))
         query_metrics[f"NDCG@{k}"] = min(1.0, (dcg / idcg)) if idcg > 0 else 0.0
 
@@ -211,8 +244,13 @@ def evaluate_query(
                 precisions.append(running_hits / (idx + 1))
         query_metrics[f"MAP@{k}"] = (sum(precisions) / num_relevant) if num_relevant > 0 and precisions else 0.0
 
-    # Evidence Coverage: Số căn cứ duy nhất tìm được / tổng số căn cứ cần tìm
-    query_metrics["Evidence_Coverage"] = len(matched_targets) / len(target_targets)
+        # Chỉ số đa căn cứ cho truy vấn multi-hop (NitiBench / EMNLP 2025).
+        found_at_k = sum(1 for r in target_first_rank.values() if r <= k)
+        query_metrics[f"Set_Recall@{k}"] = found_at_k / float(total_targets)
+        query_metrics[f"Completeness@{k}"] = 1.0 if found_at_k == total_targets else 0.0
+
+    # Evidence Coverage: tỷ lệ căn cứ duy nhất tìm được trên toàn bộ danh sách ứng viên.
+    query_metrics["Evidence_Coverage"] = len(matched_targets) / float(total_targets)
     return query_metrics
 
 
@@ -260,14 +298,26 @@ def _normalize_sample(s: Dict[str, Any]) -> Dict[str, Any]:
     return s
 
 
-def retrieve_by_mode(retriever: Any, query: str, top_k: int, mode: str) -> List[Dict[str, Any]]:
-    """Thực thi truy xuất phân tích bóc tách thành phần (Ablation Mode)."""
+def retrieve_by_mode(
+    retriever: Any,
+    query: str,
+    top_k: int,
+    mode: str,
+    must_be_effective: Optional[bool] = None,
+    **retrieve_kwargs: Any,
+) -> List[Dict[str, Any]]:
+    """Thực thi truy xuất theo chế độ bóc tách thành phần (Ablation Mode)."""
     if mode == "dense_only":
+        if must_be_effective is not None:
+            return retriever._search_dense(query, top_k=top_k, must_be_effective=must_be_effective)
         return retriever._search_dense(query, top_k=top_k)
-    elif mode == "sparse_only":
+    if mode == "sparse_only":
+        if must_be_effective is not None:
+            return retriever._search_sparse_es(query, top_k=top_k, must_be_effective=must_be_effective)
         return retriever._search_sparse_es(query, top_k=top_k)
-    else:
-        return retriever.retrieve(query, top_k=top_k)
+    if must_be_effective is not None:
+        retrieve_kwargs["must_be_effective"] = must_be_effective
+    return retriever.retrieve(query, top_k=top_k, **retrieve_kwargs)
 
 
 def run_benchmark_evaluation(

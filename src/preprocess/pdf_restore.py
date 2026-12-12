@@ -36,6 +36,7 @@ from preprocess.ocr_clean import clean_ocr_text  # noqa: E402
 
 _MIN_VI = 0.05
 _MIN_NATIVE_CHARS = 200   # lớp text gốc ngắn hơn ngần này coi như chỉ còn chữ ký số/scan → đẩy sang OCR
+_MIN_NATIVE_CHARS_PER_PAGE = 80  # PDF scan nhiều trang kèm chữ ký số (~225 ký tự / 77 trang) vẫn phải đẩy sang OCR
 _MIN_OCR_CHARS = 100
 
 
@@ -62,14 +63,24 @@ def restore_pdf(pdf_bytes: bytes, max_pages: int = 50) -> Dict[str, Any]:
         with fitz.open(stream=pdf_bytes, filetype="pdf") as d:
             pages = len(d)
     except Exception:
-        pages = 0
+        return {"method": "none", "status": "empty", "text": "", "vi_ratio": 0.0,
+                "broken_ratio": 0.0, "pages": 0, "chars": 0}
 
-    native = extract_native_text(pdf_bytes, max_pages)
-    nvi = compute_vi_ratio(native) or 0.0
-    # Nhánh C: lớp text gốc sạch & đủ dài → dùng luôn, không OCR.
-    if len(native.strip()) >= _MIN_NATIVE_CHARS and nvi >= _MIN_VI:
-        return {"method": "native_text", "status": "accepted", "text": native,
-                "vi_ratio": nvi, "broken_ratio": 0.0, "pages": pages, "chars": len(native)}
+    try:
+        native = extract_native_text(pdf_bytes, max_pages)
+    except Exception:
+        native = ""
+    native_clean, _ = clean_ocr_text(native) if native.strip() else ("", {})
+    checked_pages = max(1, min(pages, max_pages))
+    nvi = compute_vi_ratio(native_clean) or 0.0
+    # Nhánh C: lớp text gốc sau khi loại tem chữ ký số vẫn đủ dài, phủ đều các trang & đạt ngưỡng tiếng Việt → dùng luôn.
+    if (
+        len(native_clean.strip()) >= _MIN_NATIVE_CHARS
+        and (len(native_clean.strip()) / checked_pages) >= _MIN_NATIVE_CHARS_PER_PAGE
+        and nvi >= _MIN_VI
+    ):
+        return {"method": "native_text", "status": "accepted", "text": native_clean,
+                "vi_ratio": nvi, "broken_ratio": 0.0, "pages": pages, "chars": len(native_clean)}
 
     # Nhánh A/B: scan hoặc vỡ font → render + Tesseract → làm sạch hậu-OCR (bỏ râu ria, nối dòng).
     ocr_raw = perform_tesseract_ocr(pdf_bytes, max_pages=max_pages)

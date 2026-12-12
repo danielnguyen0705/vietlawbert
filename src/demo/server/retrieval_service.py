@@ -1,16 +1,16 @@
 """
-demo/server/retrieval_service.py — Microservice: Retrieval
-===========================================================
-Singleton wrapper cho LegalHybridRetriever.
-Hỗ trợ ablation qua tham số mode:
-  - "Dense"               → chỉ gọi _search_dense()
-  - "Sparse (BM25)"       → chỉ gọi _search_sparse_es()
-  - "Hybrid-RRF"          → RRF fusion, bỏ qua graph (alpha=0)
-  - "Full (+ Graph Rerank)" → pipeline đầy đủ (alpha=config.GRAPH_ALPHA)
+Dịch vụ truy xuất trung gian cho giao diện Demo Gradio (Singleton wrapper).
 
-NOTE: Khi USE_MOCK_BACKEND=true, trả về dữ liệu giả để dev/test UI
-mà không cần Qdrant/ES running. Đặt env var USE_MOCK_BACKEND=false
-khi services thật đã sẵn sàng.
+Vai trò trong kiến trúc:
+- Bọc `LegalHybridRetriever` ở dạng Singleton để tránh nạp trùng mô hình BGE-M3.
+- Điều phối 4 chế độ đối chứng (ablation) ngay trên giao diện Demo mà không làm thay đổi
+  trạng thái toàn cục của đối tượng `retriever` (an toàn khi nhiều yêu cầu chạy song song):
+  1. `Dense`: chỉ gọi `_search_dense`.
+  2. `Sparse (BM25)`: chỉ gọi `_search_sparse_es`.
+  3. `Hybrid-RRF`: chạy Tầng 1–2, chủ động tắt mở rộng đồ thị và toán tử thời gian.
+  4. `Full (+ Graph Rerank)`: chạy trọn vẹn pipeline v4 (Hybrid + CE + Graph + Temporal).
+- Tôn trọng cờ `config.MUST_BE_EFFECTIVE` (mặc định `False` ở Tầng 1 để Toán tử thời gian
+  xử lý văn bản hết hiệu lực), hỗ trợ `use_mock=True` khi phát triển giao diện không cần DB.
 """
 
 from __future__ import annotations
@@ -127,22 +127,30 @@ def retrieve(
 
     try:
         if mode == "Dense":
-            raw_docs = retriever._search_dense(query, top_k=top_k, must_be_effective=True)
+            raw_docs = retriever._search_dense(query, top_k=top_k)
             docs = raw_docs[:top_k]
 
         elif mode == "Sparse (BM25)":
-            raw_docs = retriever._search_sparse_es(query, top_k=top_k, must_be_effective=True)
+            raw_docs = retriever._search_sparse_es(query, top_k=top_k)
             docs = raw_docs[:top_k]
 
         elif mode == "Hybrid-RRF":
-            original_alpha = retriever.alpha
-            retriever.alpha = 0.0
-            docs = retriever.retrieve(query, top_k=top_k, must_be_effective=True)
-            retriever.alpha = original_alpha
+            # Tắt trực tiếp tầng đồ thị và toán tử thời gian qua tham số gọi hàm (thread-safe).
+            docs = retriever.retrieve(
+                query,
+                top_k=top_k,
+                use_expansion=False,
+                use_temporal_operator=False,
+            )
 
         else:
-            # "Full (+ Graph Rerank)" — pipeline đầy đủ
-            docs = retriever.retrieve(query, top_k=top_k, must_be_effective=True)
+            # "Full (+ Graph Rerank)" — pipeline v4 đầy đủ (Hybrid + Graph + Temporal Operator).
+            docs = retriever.retrieve(
+                query,
+                top_k=top_k,
+                use_expansion=True,
+                use_temporal_operator=True,
+            )
 
         latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         return {

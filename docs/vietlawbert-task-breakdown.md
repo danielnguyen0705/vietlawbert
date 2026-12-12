@@ -16,9 +16,9 @@
 | Quy mô ngữ liệu | 23.254 VB tĩnh, phân đoạn cơ học | VBQPPL quốc gia từ vbpl.vn | 🟡 **65.280 doc_number phân biệt** (ratio 1.0); phát biểu quy mô theo `count(DISTINCT doc_number)` chứ không theo ~160k trang |
 | Bảo toàn cấu trúc | Cắt đoạn phẳng, mất ngữ cảnh cấp trên | AST + tiêm `[META]`/`[HIERARCHY]` | 🟢 code — **gia cố mạnh 11–13/11** (reset điều, chống node cụt, bảng pipe) |
 | Khai phá mẫu đối lập | Ghép ngẫu nhiên / BM25 | GG-SLM trên HIN (Neo4j) | 🟡 code — **đã tinh chỉnh định nghĩa cực tính** (§II.1); re-mine ở cloud |
-| Hàm mục tiêu | MLM + phân loại cặp câu | **Matryoshka InfoNCE Loss** | 🔴 Chưa bắt đầu (cần GPU) |
-| Độ phân giải biểu diễn | Cố định 768d | Đa chiều {64…1024} | 🔴 Chưa bắt đầu (cần GPU) |
-| Động cơ truy xuất | Bi-Encoder đơn trên văn bản thô | **Hybrid 3 tầng RRF** (Vector+BM25+Graph) | 🟡 graph-EXPANSION 🟢 code; cross-encoder 🟢 code; verdict chờ corpus cloud |
+| Hàm mục tiêu | MLM + phân loại cặp câu | **Matryoshka InfoNCE Loss** | 🟢 đã train (bản `off256`: SupCon phân cấp ở `[256:320]`, nhãn đã lọc) |
+| Độ phân giải biểu diễn | Cố định 768d | Đa chiều {64…1024} | 🟢 đã quét (RQ2: 256d giữ 84,5% NDCG của 1024d, chốt deploy 256d) |
+| Động cơ truy xuất | Bi-Encoder đơn trên văn bản thô | **Hybrid 3 tầng RRF** (Vector+BM25+Graph) | 🟡 graph-EXPANSION 🟢 code; cross-encoder 🟢 code + weights; A/B full-corpus zero-shot vs ft **đang chạy** (3,85M điểm) |
 | Căn cứ hiệu lực | Không nhận thức thời gian | Theo vết 22 quan hệ, loại điều hết hiệu lực | 🟡 — **thêm version-VBHN 11–13/11** (node `version`/`canonical_group`) làm nền phân giải hiệu lực thời gian |
  
 ---

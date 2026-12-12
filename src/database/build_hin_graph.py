@@ -1,7 +1,12 @@
 """
-build_hin_graph.py - Động cơ nạp dữ liệu Heterogeneous Information Network (HIN) vào Neo4j.
-Ánh xạ đồng bộ cấu trúc 3 tầng: LawDocument -> Article -> Chunk và 22 quan hệ liên văn bản.
-Tự động khởi tạo Constraints & Indices và nạp quan hệ từ pipeline ontology chuẩn hóa.
+Động cơ xây dựng mạng thông tin dị thể pháp lý (HIN) trên cơ sở dữ liệu đồ thị Neo4j.
+
+Vai trò trong kiến trúc:
+- Đọc toàn bộ shard thô `.jsonl.gz`, tiền quét bản đồ định danh chuẩn hóa (tránh gộp
+  nhầm văn bản địa phương/VBHN) rồi nạp đồng bộ cây phân cấp 3 tầng
+  (`LawDocument -> Article -> Chunk`, kèm `chapter_id`) và 22 loại quan hệ pháp lý.
+- Tự động tách thẻ HTML nếu phải lấy dự phòng từ `html_raw`, và chỉ ghi checkpoint shard
+  khi toàn bộ lô nạp không có bản ghi nào bị rớt.
 """
 
 from __future__ import annotations
@@ -74,22 +79,23 @@ class HINGraphBuilder:
         return mapping
 
     def ingest_documents_batch(self, docs: List[Dict[str, Any]], batch_size: int = 500) -> int:
-        """Nạp các nút Văn bản pháp luật."""
+        """Nạp các nút Văn bản pháp luật; bảo vệ metadata bản có toàn văn không bị bản rỗng ghi đè."""
         cypher = """
         UNWIND $batch AS doc
         MERGE (d:LawDocument {doc_id: doc.doc_id})
-        SET d.doc_number = doc.doc_number,
-            d.title = doc.title,
-            d.effective_date = doc.effective_date,
-            d.status = doc.status,
-            d.org = doc.org,
-            d.signer = doc.signer,
-            d.signer_title = doc.signer_title,
-            d.issue_date = doc.issue_date,
-            d.doc_type = doc.doc_type,
-            d.legal_rank = doc.legal_rank,
-            d.version = doc.version,
-            d.canonical_group = doc.canonical_group
+        SET d.has_full_text = coalesce(d.has_full_text, false) OR coalesce(doc.has_full_text, false),
+            d.doc_number = CASE WHEN coalesce(doc.has_full_text, false) OR d.doc_number IS NULL OR d.doc_number IN ['', 'N/A'] THEN doc.doc_number ELSE d.doc_number END,
+            d.title = CASE WHEN coalesce(doc.has_full_text, false) OR d.title IS NULL OR d.title = '' THEN doc.title ELSE d.title END,
+            d.effective_date = CASE WHEN coalesce(doc.has_full_text, false) OR d.effective_date IS NULL OR d.effective_date = '' THEN doc.effective_date ELSE d.effective_date END,
+            d.status = CASE WHEN coalesce(doc.has_full_text, false) OR d.status IS NULL OR d.status = '' THEN doc.status ELSE d.status END,
+            d.org = CASE WHEN coalesce(doc.has_full_text, false) OR d.org IS NULL OR d.org IN ['', 'N/A'] THEN doc.org ELSE d.org END,
+            d.signer = CASE WHEN coalesce(doc.has_full_text, false) OR d.signer IS NULL OR d.signer = '' THEN doc.signer ELSE d.signer END,
+            d.signer_title = CASE WHEN coalesce(doc.has_full_text, false) OR d.signer_title IS NULL OR d.signer_title = '' THEN doc.signer_title ELSE d.signer_title END,
+            d.issue_date = CASE WHEN coalesce(doc.has_full_text, false) OR d.issue_date IS NULL OR d.issue_date = '' THEN doc.issue_date ELSE d.issue_date END,
+            d.doc_type = CASE WHEN coalesce(doc.has_full_text, false) OR d.doc_type IS NULL OR d.doc_type = '' THEN doc.doc_type ELSE d.doc_type END,
+            d.legal_rank = CASE WHEN coalesce(doc.has_full_text, false) OR d.legal_rank IS NULL THEN doc.legal_rank ELSE d.legal_rank END,
+            d.version = CASE WHEN coalesce(doc.has_full_text, false) OR d.version IS NULL OR d.version = '' THEN doc.version ELSE d.version END,
+            d.canonical_group = CASE WHEN coalesce(doc.has_full_text, false) OR d.canonical_group IS NULL OR d.canonical_group = '' THEN doc.canonical_group ELSE d.canonical_group END
         """
         return self.client.execute_batch(cypher, docs, batch_size=batch_size)
 
@@ -100,6 +106,7 @@ class HINGraphBuilder:
         MERGE (c:Chunk {chunk_id: ch.chunk_id})
         SET c.hierarchy_path = ch.hierarchy_path,
             c.macro_label = ch.macro_label,
+            c.chapter_id = ch.chapter_id,
             c.content = ch.text,
             c.doc_id = ch.doc_id
 
@@ -162,7 +169,8 @@ class HINGraphBuilder:
 
     def build_from_stream(self, file_path: Path, parse_chunks: bool = True,
                           id_map: Optional[Dict[str, str]] = None,
-                          latest_vbhn: Optional[Dict[str, str]] = None) -> None:
+                          latest_vbhn: Optional[Dict[str, str]] = None,
+                          only_non_valid: bool = False) -> None:
         logger.info("Đang nạp dữ liệu đồ thị từ tệp: %s...", file_path.name)
         # Dùng map TOÀN CỤC (mọi shard) nếu được truyền; nếu không, quét riêng file này.
         if id_map is not None:
@@ -188,9 +196,10 @@ class HINGraphBuilder:
                 except json.JSONDecodeError:
                     continue
 
-                # Chỉ nạp bản ghi nội dung HỢP LỆ vào graph; bỏ EMPTY/OCR_PENDING và file .quarantine
-                # (nếu không graph dính node rác + nạp trùng). OCR-rescued được đặt html_status=VALID.
-                if str(item.get("html_status") or "") != "VALID":
+                # Văn bản rỗng/chờ OCR vẫn giữ metadata hành chính (has_full_text=False) và toàn bộ
+                # Lược đồ LEGAL_RELATION để không tạo nút vỏ doc_number=None; chỉ cắt AST/Chunk khi VALID.
+                is_valid_text = str(item.get("html_status") or "") == "VALID"
+                if only_non_valid and is_valid_text:
                     continue
 
                 meta_detail = item.get("metadata_detail") or {}
@@ -202,9 +211,18 @@ class HINGraphBuilder:
                     or meta_api.get("docNum")
                     or "N/A"
                 )
-                _crawler_id = str(item.get("doc_id") or item.get("item_id") or "")
-                # KHÓA TOÀN CỤC: doc_id tất định từ bản ghi (có version cho VBHN; hàm DÙNG CHUNG với ingest).
-                doc_id = compute_record_doc_id(item) or _crawler_id or "UNKNOWN"
+                _crawler_id = str(item.get("doc_id") or item.get("item_id") or "").strip()
+                # KHÓA TOÀN CỤC: đồng nhất với corpus_gate/ingest_pipeline cả với nhóm NO_NUMBER.
+                _canon_id = compute_record_doc_id(item)
+                if _canon_id:
+                    doc_id = _canon_id
+                else:
+                    from configs.global_id import classify_doc_number
+                    _dcls, _ = classify_doc_number(doc_number)
+                    if _dcls == "NO_NUMBER" and _crawler_id:
+                        doc_id = f"NO-NUMBER-{_crawler_id}"
+                    else:
+                        doc_id = _crawler_id or "UNKNOWN"
                 title = str(item.get("title") or meta_detail.get("title") or meta_api.get("title") or "")
                 effective_date = str(
                     item.get("effective_date") or meta_detail.get("effFrom") or meta_api.get("effFrom") or ""
@@ -243,7 +261,10 @@ class HINGraphBuilder:
                     "issue_date": str(meta_detail.get("issueDate") or meta_api.get("issueDate") or ""),
                     "version": _sign if _is_vbhn else "",                       # ngày ký (bản VBHN)
                     "canonical_group": (doc_id.rsplit("-", 1)[0] if _is_vbhn else ""),  # slug gom các bản cùng số hiệu
+                    "has_full_text": is_valid_text,
                 }
+                if doc_id == "UNKNOWN" or (not is_valid_text and doc_number in ("", "N/A") and not title):
+                    continue
                 docs_buffer.append(metadata)
 
                 # Trích xuất quan hệ ontology đã chuẩn hóa
@@ -283,19 +304,29 @@ class HINGraphBuilder:
                                                 })
                                                 self._rel_type_counter[rel_type_clean] += 1
 
-                # Bóc tách AST phân rã cây phân cấp
-                if parse_chunks:
-                    raw_text = item.get("full_text") or item.get("text") or item.get("html_raw") or ""
+                # Bóc tách AST phân rã cây phân cấp (chỉ chạy trên bản ghi có toàn văn hợp lệ).
+                if parse_chunks and is_valid_text:
+                    raw_text = item.get("full_text") or item.get("text") or ""
+                    if not raw_text and item.get("html_raw"):
+                        from bs4 import BeautifulSoup
+                        soup = BeautifulSoup(str(item["html_raw"]), "html.parser")
+                        for tag in soup(["script", "style", "nav", "header", "footer"]):
+                            tag.decompose()
+                        raw_text = soup.get_text(separator="\n")
                     if len(raw_text) > 100:
                         try:
                             parsed = self.parser.parse_document(raw_text, metadata)
                             for c in parsed:
                                 meta_c = c.get("metadata", {})
+                                cid_val = str(c.get("chunk_id") or meta_c.get("chunk_id") or "").strip()
+                                if not cid_val:
+                                    continue
                                 chunks_buffer.append({
-                                    "chunk_id": str(c.get("chunk_id") or meta_c.get("chunk_id") or ""),
+                                    "chunk_id": cid_val,
                                     "doc_id": doc_id,
                                     "article_id": str(c.get("article_id") or ""),
                                     "article_num": str(c.get("article_num") or ""),
+                                    "chapter_id": str(c.get("chapter_id") or meta_c.get("chapter_id") or ""),
                                     "hierarchy_path": str(c.get("hierarchy_path") or meta_c.get("hierarchy_path") or ""),
                                     "macro_label": str(c.get("macro_label") or meta_c.get("macro_label") or ""),
                                     "text": str(c.get("text") or c.get("content") or ""),
@@ -336,6 +367,7 @@ def run_build_hin(
     password: Optional[str] = None,
     parse_chunks: bool = True,
     rebuild: bool = False,
+    backfill_empty_graph: bool = False,
 ) -> None:
     # rebuild=True: WIPE toàn bộ Neo4j + xóa checkpoint → dựng lại sạch bằng khóa canonical.
     client = Neo4jClient(uri=uri, user=user, password=password, drop_existing=rebuild)
@@ -347,13 +379,14 @@ def run_build_hin(
             logger.info("Đã xóa checkpoint HIN (%s) để dựng lại từ đầu.", HIN_CHECKPOINT_FILE.name)
         except FileNotFoundError:
             pass
-    completed = load_hin_checkpoint()
+    completed = set() if backfill_empty_graph else load_hin_checkpoint()
     path = Path(metadata_path)
 
     if path.is_dir():
         files = sorted([
             f for f in path.glob("*.jsonl*")
-            if not f.name.endswith(".quarantine.jsonl") and not f.name.endswith(".corrupted")
+            if (f.name.endswith(".jsonl.gz") or f.name.endswith(".jsonl"))
+            and not f.name.endswith((".quarantine.jsonl", ".corrupted", ".tmp", ".audit.json"))
         ])
         logger.info("Tìm thấy %d shards (Đã nạp HIN trước đó: %d).", len(files), len(completed))
         # Lượt TOÀN CỤC: gộp map crawler_id->doc_number + map bản MỚI NHẤT của mỗi nhóm VBHN (liên-shard)
@@ -368,11 +401,27 @@ def run_build_hin(
             if f.name in completed:
                 logger.info("[HIN SKIP] Bỏ qua Shard đã nạp: %s", f.name)
                 continue
-            builder.build_from_stream(f, parse_chunks=parse_chunks, id_map=global_id_map, latest_vbhn=latest_vbhn)
-            completed.add(f.name)
-            save_hin_checkpoint(completed)
+            dropped_before = getattr(client, "_dropped_total", 0)
+            builder.build_from_stream(
+                f,
+                parse_chunks=(False if backfill_empty_graph else parse_chunks),
+                id_map=global_id_map,
+                latest_vbhn=latest_vbhn,
+                only_non_valid=backfill_empty_graph,
+            )
+            # Chỉ đánh dấu checkpoint khi toàn bộ batch của shard ghi thành công không rớt bản ghi nào.
+            if not backfill_empty_graph:
+                if getattr(client, "_dropped_total", 0) == dropped_before:
+                    completed.add(f.name)
+                    save_hin_checkpoint(completed)
+                else:
+                    logger.warning("Shard %s có bản ghi bị rớt khi ghi Neo4j — KHÔNG lưu checkpoint để chạy lại lần sau.", f.name)
     else:
-        builder.build_from_stream(path, parse_chunks=parse_chunks)
+        builder.build_from_stream(
+            path,
+            parse_chunks=(False if backfill_empty_graph else parse_chunks),
+            only_non_valid=backfill_empty_graph,
+        )
 
     _dropped = getattr(client, "_dropped_total", 0)
     if _dropped:
@@ -391,6 +440,7 @@ if __name__ == "__main__":
     parser.add_argument("--password", default=config.NEO4J_PASSWORD)
     parser.add_argument("--no-chunks", action="store_true", help="Chỉ nạp văn bản và quan hệ, bỏ qua nạp Chunk")
     parser.add_argument("--rebuild", action="store_true", help="WIPE Neo4j + xóa checkpoint rồi dựng lại sạch bằng khóa canonical")
+    parser.add_argument("--backfill-empty-graph", action="store_true", help="Nạp bù metadata + Lược đồ LEGAL_RELATION cho các văn bản chưa có toàn văn mà không đụng Chunk hiện có")
     args = parser.parse_args()
 
     run_build_hin(
@@ -400,4 +450,5 @@ if __name__ == "__main__":
         password=args.password,
         parse_chunks=not args.no_chunks,
         rebuild=args.rebuild,
+        backfill_empty_graph=args.backfill_empty_graph,
     )
