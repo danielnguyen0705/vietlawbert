@@ -9,16 +9,23 @@ Kiến trúc xử lý truy vấn theo 4 tầng nối tiếp:
 2. Tầng 2 (Anchor Purification): Khi cấu hình Cross-Encoder (ví dụ bge-reranker-v2-m3),
    tái xếp hạng ngay tập ứng viên Tầng 1 (Top-50) trước khi mở rộng đồ thị, giúp
    chọn đúng mỏ neo A ở đầu bảng.
-3. Tầng 3A (Clean Typed Reference Graph Expansion): Chỉ duyệt 4 quan hệ dẫn chiếu
-   hướng dẫn thuần túy (`QUY_DINH_CHI_TIET_HUONG_DAN`, `HUONG_DAN_AP_DUNG`,
-   `DAN_CHIEU`, `GIAI_THICH`), loại bỏ hoàn toàn cạnh hub `CAN_CU_BAN_HANH` và
-   lọc bậc nút cao ngay trong Cypher. Ứng viên từ văn bản lân cận B được tìm bằng
-   cả Dense lẫn Sparse và chấm điểm ở chế độ Grounded-Bridge Cross-Encoder cùng
-   thang điểm logit với Tầng 2 (hoặc Weighted-RRF để chạy ablation).
+3. Tầng 3A (Clean Typed Reference Graph Expansion): Chỉ duyệt 5 quan hệ dẫn chiếu
+   và sửa đổi sạch (`QUY_DINH_CHI_TIET_HUONG_DAN`, `HUONG_DAN_AP_DUNG`,
+   `DAN_CHIEU`, `GIAI_THICH`, `SUA_DOI_BO_SUNG`), loại bỏ hoàn toàn cạnh hub
+   `CAN_CU_BAN_HANH` và lọc bậc nút cao ngay trong Cypher. Ứng viên từ văn bản
+   lân cận B (tối đa 1 chunk tốt nhất/văn bản) được chấm Cross-Encoder công bằng
+   trên đúng đầu vào `[query, chunk]` như Tầng 2 kèm tự hiệu chuẩn thang Sigmoid
+   `[0, 1]` so với thang logit (hoặc Weighted-RRF khi chạy ablation).
 4. Tầng 3B (Deterministic Temporal Operator): Tra cứu theo lô các quan hệ thời gian
    (`THAY_THE`, `BAI_BO`, `SUA_DOI_BO_SUNG`) trên Neo4j để gắn cảnh báo hiệu lực
-   cho văn bản cũ A và chủ động đưa điều khoản tương ứng từ văn bản thay thế B
-   lên cùng kết quả trả về.
+   lên toàn bộ cửa sổ ứng viên cũ A và chủ động đưa tối đa 3 văn bản thay thế B
+   liên quan từ Top-5 mỏ neo vào ngay dưới mỏ neo A mà không phá vỡ hạng #1.
+
+Liên kết trực tiếp với các mô-đun trong hệ thống:
+- Đầu vào dữ liệu: `database/qdrant_client.py`, `rag/es_retriever.py`,
+  `database/neo4j_client.py`, `database/cypher_templates.py`, `configs/config.py`.
+- Đầu ra phục vụ: `rag/generator.py` (tầng tạo sinh RAG), `benchmark/evaluate_rqs.py`,
+  `benchmark/evaluate_rrf.py`, `benchmark/rerank_gate.py`, `mcp_servers/legal_retrieval_mcp.py`.
 
 Cơ chế dự phòng (fail-soft): nếu Neo4j không kết nối được hoặc kho thiếu dữ liệu
 đồ thị, hệ thống tự động bỏ qua Tầng 3 và trả về kết quả Tầng 1–2 bình thường.
@@ -45,10 +52,23 @@ logger = get_subsystem_logger("rag", "retriever")
 
 def load_cross_encoder(name: str):
     """Nạp mô hình Cross-Encoder (ví dụ 'BAAI/bge-reranker-v2-m3') để tái xếp hạng Top-N."""
+    import torch
     from sentence_transformers import CrossEncoder
 
     logger.info("Nạp Cross-Encoder rerank: %s", name)
-    return CrossEncoder(name)
+    kwargs: Dict[str, Any] = {"max_length": 1024}
+    if torch.cuda.is_available():
+        # BFloat16 + giới hạn 1024 token tránh tràn VRAM SDPA trên các điều luật dài (BGE-M3 hỗ trợ tới 8192)
+        kwargs["model_kwargs"] = {"dtype": torch.bfloat16}
+    return CrossEncoder(name, **kwargs)
+
+
+def _predict_ce(reranker: Any, pairs: List[List[str]], batch_size: int = 8):
+    """Gọi Cross-Encoder theo lô nhỏ tránh OOM, tương thích ngược với mock reranker trong unit test."""
+    try:
+        return reranker.predict(pairs, batch_size=batch_size, show_progress_bar=False)
+    except TypeError:
+        return reranker.predict(pairs)
 
 
 def resolve_reranker(reranker_model, config_name: str = "", loader=load_cross_encoder):
@@ -792,10 +812,13 @@ class LegalHybridRetriever:
                 item["temporal_warning"] = " ".join(warnings)
                 item["superseded_by"] = superseded
 
-        # Gom danh sách văn bản THAY_THE / SUA_DOI_BO_SUNG có toàn văn cần kéo điều khoản.
-        # Riêng BAI_BO hoặc văn bản chưa có toàn văn chỉ gắn cảnh báo lên A để trả lời trung thực.
+        # Chỉ tiêm/đôn ứng viên B cho tối đa Top-5 văn bản mỏ neo đầu bảng (vẫn giữ nguyên
+        # temporal_warning trên toàn bộ probe_window để bộ sinh cảnh báo đầy đủ).
+        top_anchor_docs = set(probe_docs[:5])
         new_doc_origin: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         for old_dn, reps in replacements_by_old.items():
+            if old_dn not in top_anchor_docs:
+                continue
             for rep in reps:
                 if rep["rel_type"] == "BAI_BO" or not rep["has_full_text"]:
                     continue
@@ -812,12 +835,12 @@ class LegalHybridRetriever:
         replacement_chunks = self._fetch_chunks_in_docs(
             query=query,
             doc_numbers=list(new_doc_origin.keys()),
-            top_k=max(10, len(new_doc_origin) * 2),
+            top_k=max(8, min(20, len(new_doc_origin) * 2)),
             must_be_effective=False,
             query_vec=query_vec,
         )
 
-        # Chọn tối đa 2 chunk tốt nhất cho mỗi văn bản thay thế B để không làm loãng Top-K.
+        # Chọn tối đa 1 chunk tốt nhất cho mỗi văn bản thay thế B để không làm loãng Top-K.
         per_doc_count: Dict[str, int] = defaultdict(int)
         to_promote_existing: List[Dict[str, Any]] = []
         injected_items: List[Dict[str, Any]] = []
@@ -825,7 +848,7 @@ class LegalHybridRetriever:
             ndn = _doc_number(ch)
             if ndn not in new_doc_origin:
                 continue
-            if per_doc_count[ndn] >= 2:
+            if per_doc_count[ndn] >= 1:
                 continue
             per_doc_count[ndn] += 1
 
@@ -855,25 +878,38 @@ class LegalHybridRetriever:
         if not scoring_batch:
             return candidates
 
-        # Chấm điểm ứng viên B trên cùng thang điểm; giữ mỏ neo A hạng 1 nếu CE của B thấp hơn A
-        # nhưng vẫn kéo B vào sát ngay dưới A (nâng Completeness@10 mà không phá Hit@1/MRR của A).
+        # Chấm điểm ứng viên B công bằng trên cùng đầu vào `[query, chunk]` như Tầng 2.
+        # Tự nhận diện thang điểm xác suất Sigmoid [0, 1] (sentence-transformers v3+/v5)
+        # so với thang logit không giới hạn để không đôn nhầm văn bản nhiễu làm ngập Top-10.
         if self.reranker is not None:
-            pairs = [
-                [
-                    f"{query} [Văn bản {it['temporal_relation']} cho {it['replaces_doc']}]",
-                    _chunk_text(it),
-                ]
-                for it in scoring_batch
-            ]
-            ce_vals = self.reranker.predict(pairs)
-            for idx, it in enumerate(scoring_batch):
-                ce_score = float(ce_vals[idx])
+            pairs = [[query, _chunk_text(it)] for it in scoring_batch]
+            ce_vals = _predict_ce(self.reranker, pairs)
+            base_scores = list(anchor_best_score.values())
+            is_prob_scale = bool(base_scores) and all(0.0 <= s <= 1.05 for s in base_scores)
+
+            scored_items = sorted(
+                zip(scoring_batch, ce_vals),
+                key=lambda x: float(x[1]),
+                reverse=True,
+            )
+            promoted_budget = 3
+            promoted_used = 0
+            for it, raw_ce in scored_items:
+                ce_score = float(raw_ce)
                 anchor_score = anchor_best_score.get(it["replaces_doc"], ce_score)
-                # Chỉ đôn B khi CE không lạc đề sâu so với mỏ neo (tránh bơm văn bản không liên quan).
-                if ce_score > anchor_score - 3.0:
-                    promoted = max(ce_score, anchor_score - 0.01)
+                if is_prob_scale:
+                    # Chỉ đôn B dưới mỏ neo A khi B thực sự liên quan (ngưỡng tối thiểu 0,10 và >= 25% mỏ neo)
+                    if promoted_used < promoted_budget and ce_score >= max(0.10, anchor_score * 0.25):
+                        promoted = min(anchor_score - 0.005, max(ce_score, anchor_score * 0.85))
+                        promoted_used += 1
+                    else:
+                        promoted = ce_score
                 else:
-                    promoted = ce_score
+                    if promoted_used < promoted_budget and ce_score > anchor_score - 3.0:
+                        promoted = max(ce_score, anchor_score - 0.01)
+                        promoted_used += 1
+                    else:
+                        promoted = ce_score
                 prev_score = float(it.get("final_rerank_score", -1e9)) if it in to_promote_existing else -1e9
                 it["final_rerank_score"] = round(max(prev_score, promoted), 4)
                 it["temporal_ce_score"] = round(ce_score, 4)
@@ -934,7 +970,7 @@ class LegalHybridRetriever:
         # --- Tầng 2: Anchor Purification (Cross-Encoder trên tập Hybrid Top-N) ---
         if self.reranker is not None:
             base_pairs = [[query, _chunk_text(c)] for c in candidates]
-            base_ce_scores = self.reranker.predict(base_pairs)
+            base_ce_scores = _predict_ce(self.reranker, base_pairs)
             for idx, c in enumerate(candidates):
                 sc = float(base_ce_scores[idx])
                 c["stage2_score"] = round(sc, 4)
@@ -1054,16 +1090,29 @@ class LegalHybridRetriever:
                 by_id[cid] = c
 
         if exp_mode == "grounded_bridge_ce" and self.reranker is not None:
-            bridge_pairs = []
+            # Giữ tối đa 1 chunk tốt nhất mỗi văn bản lân cận B để tránh 1 văn bản nhiễu chiếm nhiều vị trí.
+            dedup_hits: List[Dict[str, Any]] = []
+            seen_exp_docs = set()
             for h in exp_hits:
-                seed_doc = h.get("bridge_seed_doc", "")
-                rel_type = h.get("bridge_rel_type", "")
-                snippet = h.get("bridge_seed_snippet", "")
-                bridge_ctx = f"{query} [Căn cứ liên kết: {seed_doc} ({rel_type}) — {snippet}]"
-                bridge_pairs.append([bridge_ctx, _chunk_text(h)])
+                dn = _doc_number(h)
+                if dn and dn in seen_exp_docs:
+                    continue
+                if dn:
+                    seen_exp_docs.add(dn)
+                dedup_hits.append(h)
 
-            exp_ce_scores = self.reranker.predict(bridge_pairs)
-            for idx, h in enumerate(exp_hits):
+            # Chấm điểm ứng viên B công bằng trên cùng truy vấn gốc `[query, chunk]` như Tầng 2
+            # để tránh thổi phồng điểm giả do lặp số hiệu mỏ neo trong bridge_ctx.
+            bridge_pairs = [[query, _chunk_text(h)] for h in dedup_hits]
+            exp_ce_scores = _predict_ce(self.reranker, bridge_pairs)
+
+            base_scores = [float(c.get("final_rerank_score", 0.0)) for c in by_id.values()]
+            is_prob_scale = bool(base_scores) and all(0.0 <= s <= 1.05 for s in base_scores)
+            # Trên thang xác suất Sigmoid [0, 1], thu tỷ lệ tín hiệu đồ thị (x0,05) để làm tie-breaker
+            # nhẹ thay vì lấn át điểm Cross-Encoder của mỏ neo chính.
+            scale = 0.05 if is_prob_scale else 1.0
+
+            for idx, h in enumerate(dedup_hits):
                 cid = _chunk_id(h)
                 if not cid:
                     continue
@@ -1071,7 +1120,7 @@ class LegalHybridRetriever:
                 deg = max(1, int(h.get("bridge_neighbor_degree", 1)))
                 # Giảm chấn logarit theo bậc nút để tránh văn bản tổng quát bậc cao chiếm vị trí.
                 graph_signal = 1.0 / math.log2(2.0 + deg)
-                boost = w_exp * graph_signal
+                boost = w_exp * scale * graph_signal
 
                 if cid in by_id:
                     existing = by_id[cid]

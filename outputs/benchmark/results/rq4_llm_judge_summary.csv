@@ -1,0 +1,2 @@
+﻿Valid_Judge_Samples,Failed_Judge_Samples,Mean_Faithfulness,Mean_Answer_Relevance,Mean_Context_Precision,Generation_Failed_Samples
+50,0,0.7844,0.7074,0.5426,0

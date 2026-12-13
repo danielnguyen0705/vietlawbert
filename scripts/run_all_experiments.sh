@@ -132,10 +132,14 @@ CHECKPOINTS_DIR="outputs/checkpoints"
 LOG_DIR="outputs/logs/experiments"
 FINAL_MODEL_DIR="outputs/models/vietlawbert_mrl_final"
 
-# Nạp EVAL_API_KEY từ .env nếu shell chưa export (để BƯỚC 0.3 sinh multi-hop chạy tự động)
+# Nạp EVAL_API_KEY và HF_TOKEN từ .env nếu shell chưa export (để BƯỚC 0.3 multi-hop và gated repo PhoBERT chạy tự động)
 if [ -z "${EVAL_API_KEY:-}" ] && [ -f ".env" ]; then
     EVAL_API_KEY="$(grep -E '^EVAL_API_KEY=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ')"
     export EVAL_API_KEY
+fi
+if [ -z "${HF_TOKEN:-}" ] && [ -f ".env" ]; then
+    HF_TOKEN="$(grep -E '^HF_TOKEN=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ')"
+    export HF_TOKEN
 fi
 
 mkdir -p "$RESULTS_DIR" "$CHECKPOINTS_DIR" "$LOG_DIR" "outputs/models" "${DATA_STORAGE_ROOT}/logs" "outputs/artifacts/triplets" "$BENCHMARK_DIR"
@@ -427,8 +431,8 @@ python3 -u -m benchmark.evaluate_rqs \
 echo ">>> [BƯỚC 4d] Cổng Phương án A (so sánh trực diện Cross-Encoder vs VietLawBERT fine-tuned trên cùng Top-50)..."
 python3 -u -m benchmark.rerank_gate \
   --benchmark-dir "$BENCHMARK_DIR" \
-  --finetuned-ckpt "$TARGET_EVAL_MODEL" \
-  --ce-model "$RERANKER_NAME" \
+  --ft "$TARGET_EVAL_MODEL" \
+  --ce "$RERANKER_NAME" \
   --split test \
   --output-dir "$RESULTS_DIR" \
   --device "$DEVICE" || true

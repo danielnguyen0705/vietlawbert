@@ -30,7 +30,9 @@ def test_bo_doan_qua_ngan():
 def test_build_appendix_chunks_cha_con(tmp_path):
     import io
     import zipfile
-    import docx
+    import pytest
+
+    docx = pytest.importorskip("docx")
     from preprocess.appendix_extract import build_appendix_chunks
 
     d = docx.Document()

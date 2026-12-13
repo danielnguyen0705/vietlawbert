@@ -160,12 +160,12 @@ class UniversalEncoderWrapper:
                     outputs = self.core_encoder(**encoder_inputs)
                     last_hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
                     if getattr(self, "pooling_mode", "mean") == "cls":
-                        batch_vecs = last_hidden[:, 0].cpu().numpy()
+                        batch_vecs = last_hidden[:, 0].float().cpu().numpy()
                     else:
                         mask = encoder_inputs["attention_mask"].unsqueeze(-1).expand(last_hidden.size()).float()
-                        sum_emb = torch.sum(last_hidden * mask, dim=1)
+                        sum_emb = torch.sum(last_hidden.float() * mask, dim=1)
                         sum_mask = torch.clamp(mask.sum(dim=1), min=1e-9)
-                        batch_vecs = (sum_emb / sum_mask).cpu().numpy()
+                        batch_vecs = (sum_emb / sum_mask).float().cpu().numpy()
                     all_embs.append(batch_vecs)
             embs = np.vstack(all_embs)
 
@@ -269,6 +269,9 @@ class MultiModelBaselineComparator:
         per_query_rows = []  # NDCG@10 TỪNG câu (per-query) cho kiểm định t-test/Wilcoxon khi viết báo cáo
 
         for ds_name, samples in self.datasets.items():
+            if not samples:
+                logger.warning("Bỏ qua tập kiểm chuẩn rỗng [%s] (0 mẫu).", ds_name)
+                continue
             if ds_name == "vietlawbench_1000" and len(self.datasets) > 1:
                 continue
 

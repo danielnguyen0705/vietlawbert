@@ -299,7 +299,7 @@ def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: st
 
     kept, stats = [], {"corpus_pairs": len(pairs), "xet": 0, "leak_gate0": 0, "no_chunk": 0,
                        "topic_mismatch": 0, "leak_docnum": 0, "leak_relation": 0, "single_hop": 0,
-                       "unfaithful": 0, "gen_err": 0}
+                       "unfaithful": 0, "gen_err": 0, "ver_err": 0}
     seen_pairs: Set[FrozenSet[str]] = set()
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -313,7 +313,7 @@ def build(bucket: str, target: int, gen_model: str, ver_model: str, out_path: st
 
     def _bump(key):
         with write_lock:
-            stats[key] += 1
+            stats[key] = stats.get(key, 0) + 1
 
     def _process(p):
         if stop.is_set():
@@ -425,8 +425,8 @@ def main():
     ap = argparse.ArgumentParser(description="Sinh subset Multi-hop từ đồ thị HIN")
     ap.add_argument("--bucket", choices=["TEMPORAL", "REFERENCE"], required=True)
     ap.add_argument("--target", type=int, default=200)
-    ap.add_argument("--gen-model", default="claude-sonnet-4.6")
-    ap.add_argument("--ver-model", default="gemini-3.6-flash")
+    ap.add_argument("--gen-model", default=os.getenv("EVAL_MODEL", "claude-sonnet-5-5"))
+    ap.add_argument("--ver-model", default=os.getenv("PRIMARY_LLM_MODEL", "claude-haiku-5-5"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--triplets", default="outputs/artifacts/triplets/hin_triplets.parquet")
     ap.add_argument("--workers", type=int, default=10)

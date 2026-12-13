@@ -274,6 +274,9 @@ def load_benchmark(benchmark_dir: str | Path) -> Dict[str, List[Dict[str, Any]]]
                     except json.JSONDecodeError:
                         continue
 
+        if not samples:
+            logger.warning("Bỏ qua tệp kiểm chuẩn rỗng '%s' (0 câu hỏi).", filename)
+            continue
         ds_name = filename.replace(".jsonl", "")
         datasets[ds_name] = [_normalize_sample(s) for s in samples]
         logger.info("✓ Đã nạp thành công '%s': %d câu hỏi.", filename, len(samples))

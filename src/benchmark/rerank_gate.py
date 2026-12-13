@@ -68,7 +68,11 @@ def ce_rerank(ce: Any, query: str, cands: List[Dict[str, Any]]) -> List[Dict[str
     """Tái xếp hạng tập ứng viên bằng Cross-Encoder."""
     if not cands:
         return []
-    scores = ce.predict([[query, str(c.get("content") or c.get("text") or "")] for c in cands])
+    pairs = [[query, str(c.get("content") or c.get("text") or "")] for c in cands]
+    try:
+        scores = ce.predict(pairs, batch_size=8, show_progress_bar=False)
+    except TypeError:
+        scores = ce.predict(pairs)
     return [cands[int(i)] for i in np.argsort(-np.asarray(scores, dtype=np.float32))]
 
 
@@ -163,13 +167,38 @@ def main() -> None:
     # Nạp mô hình fine-tuned nếu thư mục checkpoint có mặt trên máy (tránh crash khi clone máy mới).
     ft_path = Path(args.ft)
     if ft_path.exists():
-        enc_ft = SentenceTransformer(str(ft_path), device=device)
+        meta_path = ft_path / "model_meta.json"
+        if meta_path.exists() and not (ft_path / "modules.json").exists():
+            import json
+            from sentence_transformers import models as st_models
+
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            pool_mode = str(meta.get("pooling_mode") or "cls").lower()
+            word_emb = st_models.Transformer(str(ft_path), max_seq_length=512)
+            emb_dim = (
+                word_emb.get_embedding_dimension()
+                if hasattr(word_emb, "get_embedding_dimension")
+                else word_emb.get_word_embedding_dimension()
+            )
+            pooling = st_models.Pooling(
+                emb_dim,
+                pooling_mode_cls_token=(pool_mode == "cls"),
+                pooling_mode_mean_tokens=(pool_mode != "cls"),
+            )
+            enc_ft = SentenceTransformer(modules=[word_emb, pooling], device=device)
+        else:
+            enc_ft = SentenceTransformer(str(ft_path), device=device)
         rerankers["off256"] = lambda q, c: bi_rerank(enc_ft, q, c, dim=256)
         rerankers["off1024"] = lambda q, c: bi_rerank(enc_ft, q, c, dim=None)
     else:
         print(f"[CẢNH BÁO] Không tìm thấy checkpoint fine-tuned tại {ft_path}; bỏ qua off256/off1024.", flush=True)
 
-    ce = CrossEncoder(args.ce, device=device)
+    import torch
+
+    ce_kwargs: Dict[str, Any] = {"device": device, "max_length": 1024}
+    if device == "cuda" and torch.cuda.is_available():
+        ce_kwargs["model_kwargs"] = {"dtype": torch.bfloat16}
+    ce = CrossEncoder(args.ce, **ce_kwargs)
     rerankers["ce"] = lambda q, c: ce_rerank(ce, q, c)
 
     out = Path(args.output_dir)

@@ -420,3 +420,65 @@ def test_hin_builder_preserves_empty_doc_metadata_and_relations_without_chunks(t
     assert mock_cli.rels[0]["relation_type"] == "THAY_THE"
     assert len(mock_cli.chunks) == 0
 
+
+def test_sigmoid_scale_preserves_top_anchors_and_blocks_low_ce_noise():
+    """Kiểm định thang điểm Sigmoid [0, 1] của bge-reranker-v2-m3: bảo vệ mỏ neo mạnh và chặn hàng xóm/thay thế nhiễu."""
+
+    class _FakeSigmoidCE:
+        def predict(self, pairs, **_kwargs):
+            out = []
+            for _q, doc_text in pairs:
+                if "ANCHOR_A" in doc_text:
+                    out.append(0.85)
+                elif "ANCHOR_C" in doc_text:
+                    out.append(0.60)
+                elif "HOP2_RELEVANT" in doc_text:
+                    out.append(0.72)
+                elif "NOISE_NEIGHBOR" in doc_text or "NOISE_REPLACE" in doc_text:
+                    out.append(0.02)
+                else:
+                    out.append(0.10)
+            return np.asarray(out, dtype=np.float32)
+
+    stage1_docs = [
+        {"chunk_id": "a1", "doc_number": "01/2099/SYN-A", "content": "ANCHOR_A quy dinh goc."},
+        {"chunk_id": "c1", "doc_number": "03/2099/SYN-C", "content": "ANCHOR_C quy dinh lien quan."},
+    ]
+    by_doc = {
+        "02/2099/SYN-BREL": [{"chunk_id": "b1", "doc_number": "02/2099/SYN-BREL", "content": "HOP2_RELEVANT chi tiet."}],
+        "04/2099/SYN-BNOISE": [{"chunk_id": "n1", "doc_number": "04/2099/SYN-BNOISE", "content": "NOISE_NEIGHBOR lac de."}],
+        "05/2099/SYN-TNOISE": [{"chunk_id": "t1", "doc_number": "05/2099/SYN-TNOISE", "content": "NOISE_REPLACE lac de."}],
+    }
+    neo = _FakeNeo4jDriver(
+        ref_records=[
+            {"seed_dn": "01/2099/SYN-A", "neighbor_doc_number": "02/2099/SYN-BREL", "rel_type": "QUY_DINH_CHI_TIET_HUONG_DAN", "neighbor_degree": 3},
+            {"seed_dn": "01/2099/SYN-A", "neighbor_doc_number": "04/2099/SYN-BNOISE", "rel_type": "QUY_DINH_CHI_TIET_HUONG_DAN", "neighbor_degree": 3},
+        ],
+        temporal_records=[
+            {"target_dn": "01/2099/SYN-A", "replacement_doc_number": "05/2099/SYN-TNOISE", "rel_type": "THAY_THE", "replacement_status": "Còn hiệu lực"},
+        ],
+    )
+    ret = LegalHybridRetriever(
+        qdrant_wrapper=_FakeQdrant(stage1_docs, by_doc),
+        es_retriever=_FakeESWrapper(stage1_docs, by_doc),
+        encoder_model=_FakeEncoder(),
+        reranker_model=_FakeSigmoidCE(),
+        neo4j_driver=neo,
+    )
+
+    res = ret.retrieve(
+        "Cau hoi kiem dinh thang Sigmoid",
+        top_k=3,
+        use_expansion=True,
+        graph_exp_mode="grounded_bridge_ce",
+        graph_exp_weight=0.5,
+        use_temporal_operator=True,
+    )
+    docs = [r["doc_number"] for r in res]
+    assert docs[0] == "01/2099/SYN-A"
+    assert docs[1] == "02/2099/SYN-BREL"
+    assert docs[2] == "03/2099/SYN-C"
+    assert "04/2099/SYN-BNOISE" not in docs
+    assert "05/2099/SYN-TNOISE" not in docs
+
+

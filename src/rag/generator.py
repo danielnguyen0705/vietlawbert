@@ -8,6 +8,10 @@ Vai trò trong kiến trúc:
 - Đưa trực tiếp cảnh báo hiệu lực thời gian (`temporal_warning`) và dấu vết cầu nối đồ thị
   (`bridge_seed_doc`) từ `LegalHybridRetriever` v4 vào ngữ cảnh để LLM ưu tiên trích đúng văn bản
   còn hiệu lực và ghi chú rõ văn bản đã bị thay thế/bãi bỏ.
+
+Liên kết trực tiếp:
+- Đầu vào: `rag/retriever.py` (`LegalHybridRetriever`), `database/mongo_client.py` (toàn văn đối chứng).
+- Đầu ra phục vụ: `benchmark/evaluate_rqs.py` (RQ4 LLM-as-a-Judge), `demo/app.py`, `main.py --ask`.
 """
 
 from __future__ import annotations
@@ -18,7 +22,6 @@ import logging
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 
-import httpx
 from openai import OpenAI
 
 from configs.config import config
@@ -178,10 +181,11 @@ class ResilientLLMDispatcher:
 
     def _get_client(self, node: LLMProviderNode) -> OpenAI:
         if node.name not in self._clients:
+            # Dùng float thuần cho timeout để tương thích cả openai 1.x (httpx) và openai 2.x (httpx2)
             self._clients[node.name] = OpenAI(
                 base_url=node.api_base,
                 api_key=node.api_key,
-                timeout=httpx.Timeout(node.timeout, connect=5.0),
+                timeout=float(node.timeout),
                 max_retries=0,
             )
         return self._clients[node.name]
