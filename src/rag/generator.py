@@ -57,7 +57,9 @@ LEGAL_SYSTEM_INSTRUCTION = (
     "  4. Tuyệt đối không suy diễn hoặc đưa thông tin ngoài phạm vi tài liệu đã cung cấp.\n"
     "  5. Nếu Cảnh báo hiệu lực ghi rõ văn bản thay thế/sửa đổi chưa có toàn văn trong kho, "
     "phải nêu rõ số hiệu văn bản thay thế và khuyến nghị đối chiếu trên cổng VBPL, "
-    "không tự bịa nội dung điều khoản của văn bản thiếu toàn văn.\n\n"
+    "không tự bịa nội dung điều khoản của văn bản thiếu toàn văn.\n"
+    "  6. Trả lời thẳng trọng tâm câu hỏi trước rồi mới ghi ngắn gọn 1–2 dòng lưu ý hiệu lực nếu có; "
+    "ngày hiệu lực trong siêu dữ liệu là ngày BẮT ĐẦU có hiệu lực, tuyệt đối không diễn giải thành ngày hết hiệu lực.\n\n"
 
     "TRƯỜNG HỢP B — KHI TÀI LIỆU KHÔNG CÓ NỘI DUNG LIÊN QUAN:\n"
     "Trả lời DUY NHẤT câu sau, không thêm bất kỳ nội dung nào khác:\n"

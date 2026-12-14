@@ -7,10 +7,10 @@ import os
 import sys
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-for _p in (os.path.join(_REPO_ROOT, "scripts"), os.path.join(_REPO_ROOT, "src")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-from make_pilot_sample import doc_type_proxy, allocate, build_sample  # noqa: E402
+_SRC_DIR = os.path.join(_REPO_ROOT, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+from quality.corpus_audit.pilot_sample import doc_type_proxy, allocate, build_sample  # noqa: E402
 
 
 def test_doc_type_proxy_tai_dung_phan_loai_repo():

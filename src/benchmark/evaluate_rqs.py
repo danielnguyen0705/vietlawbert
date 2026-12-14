@@ -965,25 +965,228 @@ class ScientificBenchmarkRunner:
             dataset_label="multihop",
         )
 
-    def evaluate_rq4_groundedness(self, out_path: Path, n_samples: int = 50):
-        """RQ4: Đánh giá độ trung thực RAG thực tế bằng LegalGenerator + LLM-as-a-Judge.
+    @staticmethod
+    def _annotate_vlqa_drift_from_neo4j(samples: List[Dict[str, Any]], neo4j_driver=None) -> Dict[int, str]:
+        """Gắn nhãn `Drifted` / `Stable` cho từng mẫu VLQA theo đúng schema Neo4j (`d.status` + `LEGAL_RELATION`)."""
+        from benchmark.splits import extract_sample_doc_keys
 
-        Gọi trực tiếp `LegalGenerator.ask(...)` thay vì cắt thô 300 ký tự văn bản đầu vào.
-        Nếu không kết nối được LLM sinh câu trả lời, ghi rõ trạng thái thất bại thay vì
-        đánh giá nhầm văn bản thô gây méo điểm Answer_Relevance.
+        idx_to_keys: Dict[int, set] = {i: extract_sample_doc_keys(s) for i, s in enumerate(samples)}
+        raw_dns: set = set()
+        for s in samples:
+            for f in ("ground_truth_doc_numbers", "relevant_laws"):
+                vals = s.get(f)
+                if isinstance(vals, list):
+                    for v in vals:
+                        if str(v or "").strip():
+                            raw_dns.add(str(v).strip())
+            if str(s.get("ground_truth_doc_number") or "").strip():
+                raw_dns.add(str(s["ground_truth_doc_number"]).strip())
+            for g in (s.get("ground_truth_docs") or []):
+                if isinstance(g, dict) and str(g.get("doc_number") or "").strip():
+                    raw_dns.add(str(g["doc_number"]).strip())
+
+        all_dns = sorted(raw_dns)
+        if not all_dns:
+            return {i: "Stable" for i in range(len(samples))}
+
+        from benchmark.splits import normalize_doc_key
+
+        drifted_keys: set = set()
+        driver = neo4j_driver
+        owns_driver = False
+        try:
+            if driver is None:
+                from neo4j import GraphDatabase
+
+                driver = GraphDatabase.driver(config.NEO4J_URI, auth=(config.NEO4J_USER, config.NEO4J_PASSWORD))
+                owns_driver = True
+            with driver.session() as sess:
+                # 1. Tra trạng thái hiệu lực theo chỉ mục law_doc_number
+                for start in range(0, len(all_dns), 250):
+                    batch = all_dns[start : start + 250]
+                    for rec in sess.run(
+                        "UNWIND $dns AS dn "
+                        "MATCH (a:LawDocument {doc_number: dn}) "
+                        "RETURN a.doc_number AS dn, coalesce(a.status, '') AS st",
+                        dns=batch,
+                    ):
+                        st = str(rec["st"] or "").lower()
+                        if ("hết hiệu lực" in st) or ("ngưng hiệu lực" in st):
+                            dn_raw = str(rec["dn"] or "").strip()
+                            drifted_keys.add(dn_raw.lower())
+                            drifted_keys.add(normalize_doc_key(dn_raw))
+
+                # 2. Chỉ truy vết cạnh biến động cho các văn bản còn đang ghi 'Còn hiệu lực'
+                remaining = [dn for dn in all_dns if normalize_doc_key(dn) not in drifted_keys and dn.lower() not in drifted_keys]
+                for start in range(0, len(remaining), 100):
+                    batch = remaining[start : start + 100]
+                    for rec in sess.run(
+                        "UNWIND $dns AS dn "
+                        "MATCH (b:LawDocument)-[r:LEGAL_RELATION]->(a:LawDocument {doc_number: dn}) "
+                        "WHERE r.type IN ['THAY_THE', 'BAI_BO', 'SUA_DOI_BO_SUNG'] "
+                        "RETURN DISTINCT dn",
+                        dns=batch,
+                    ):
+                        dn_raw = str(rec["dn"] or "").strip()
+                        drifted_keys.add(dn_raw.lower())
+                        drifted_keys.add(normalize_doc_key(dn_raw))
+        except Exception as exc:
+            logger.warning("RQ4: Không tra được nhãn drift từ Neo4j (%s) — dùng nhãn có sẵn nếu có.", exc)
+            out: Dict[int, str] = {}
+            for i, s in enumerate(samples):
+                raw = str(s.get("drift_status") or s.get("nhan_drift") or "").strip()
+                out[i] = raw if raw else "Unknown"
+            return out
+        finally:
+            if owns_driver and driver is not None:
+                try:
+                    driver.close()
+                except Exception:
+                    pass
+
+        labels: Dict[int, str] = {}
+        for i, keys in idx_to_keys.items():
+            labels[i] = "Drifted" if any(k in drifted_keys for k in keys) else "Stable"
+        return labels
+
+    def _select_rq4_stratified_samples(
+        self,
+        n_samples: int = 50,
+        split: str = "test",
+        seed: int = 42,
+        neo4j_driver=None,
+    ) -> List[Dict[str, Any]]:
+        """Chọn bộ mẫu RQ4 phân tầng từ tập test độc lập: 60% VLQA (giữ tỷ lệ Stable/Drifted) + 20% Temporal + 20% Reference."""
+        from benchmark.splits import select_split
+
+        rng = random.Random(seed)
+        vlqa_test = select_split(self.vlqa_samples, split=split, dev_ratio=0.2, seed=seed) if self.vlqa_samples else []
+        mh_temp_raw = self.datasets.get("multihop_temporal", [])
+        mh_ref_raw = self.datasets.get("multihop_reference", [])
+        temp_test = select_split(mh_temp_raw, split=split, dev_ratio=0.25, seed=seed) if mh_temp_raw else []
+        ref_test = select_split(mh_ref_raw, split=split, dev_ratio=0.25, seed=seed) if mh_ref_raw else []
+
+        # Dự phòng nếu bộ dữ liệu không tách được 3 nhánh (ví dụ bộ test giả lập nhỏ)
+        if not vlqa_test and not temp_test and not ref_test:
+            fallback = list(self._eval_pool_samples[:n_samples])
+            return [
+                {
+                    **s,
+                    "qid": s.get("benchmark_id") or s.get("qid") or s.get("id") or f"RQ4_{i}",
+                    "dataset": str(s.get("dataset") or "VLQA-test"),
+                    "drift_status": str(s.get("drift_status") or s.get("nhan_drift") or "Unknown"),
+                }
+                for i, s in enumerate(fallback, 1)
+            ]
+
+        n_temp_target = min(len(temp_test), round(n_samples * 0.20)) if temp_test else 0
+        n_ref_target = min(len(ref_test), round(n_samples * 0.20)) if ref_test else 0
+        n_vlqa_target = min(len(vlqa_test), max(0, n_samples - n_temp_target - n_ref_target))
+
+        picked: List[Dict[str, Any]] = []
+
+        if n_vlqa_target > 0:
+            drift_map = self._annotate_vlqa_drift_from_neo4j(vlqa_test, neo4j_driver=neo4j_driver)
+            by_drift: Dict[str, List[Dict[str, Any]]] = {}
+            for i, s in enumerate(vlqa_test):
+                lbl = drift_map.get(i, "Unknown")
+                item = dict(s)
+                item["qid"] = str(s.get("benchmark_id") or s.get("qid") or s.get("id") or f"VLQA_{i}")
+                item["dataset"] = "VLQA-test"
+                item["drift_status"] = lbl
+                by_drift.setdefault(lbl, []).append(item)
+            for grp in by_drift.values():
+                rng.shuffle(grp)
+
+            total_v = len(vlqa_test)
+            vlqa_chosen: List[Dict[str, Any]] = []
+            # Phân bổ theo đúng tỷ lệ thực tế của tập VLQA-test (ưu tiên bảo toàn cả nhóm thiểu số >= 1)
+            quotas: Dict[str, int] = {}
+            remainders: List[Tuple[float, str]] = []
+            for lbl, grp in sorted(by_drift.items()):
+                exact = n_vlqa_target * len(grp) / total_v
+                q_int = min(len(grp), int(exact))
+                if q_int == 0 and len(grp) > 0 and n_vlqa_target >= len(by_drift):
+                    q_int = 1
+                quotas[lbl] = q_int
+                remainders.append((exact - q_int, lbl))
+            while sum(quotas.values()) > n_vlqa_target:
+                largest = max(quotas, key=lambda k: quotas[k])
+                quotas[largest] -= 1
+            for _, lbl in sorted(remainders, reverse=True):
+                if sum(quotas.values()) >= n_vlqa_target:
+                    break
+                if quotas[lbl] < len(by_drift[lbl]):
+                    quotas[lbl] += 1
+            for lbl in sorted(by_drift):
+                vlqa_chosen.extend(by_drift[lbl][: quotas[lbl]])
+            picked.extend(vlqa_chosen)
+
+        if n_temp_target > 0:
+            temp_copy = list(temp_test)
+            rng.shuffle(temp_copy)
+            for i, s in enumerate(temp_copy[:n_temp_target]):
+                item = dict(s)
+                item["qid"] = str(s.get("benchmark_id") or s.get("qid") or s.get("id") or f"MH_TEMP_{i}")
+                item["dataset"] = "GraphMH-test"
+                item["drift_status"] = "Temporal"
+                picked.append(item)
+
+        if n_ref_target > 0:
+            ref_copy = list(ref_test)
+            rng.shuffle(ref_copy)
+            for i, s in enumerate(ref_copy[:n_ref_target]):
+                item = dict(s)
+                item["qid"] = str(s.get("benchmark_id") or s.get("qid") or s.get("id") or f"MH_REF_{i}")
+                item["dataset"] = "GraphMH-test"
+                item["drift_status"] = "Reference"
+                picked.append(item)
+
+        return picked[:n_samples]
+
+    def evaluate_rq4_groundedness(
+        self,
+        out_path: Path,
+        n_samples: int = 50,
+        split: str = "test",
+        reranker_model: Optional[str] = "BAAI/bge-reranker-v2-m3",
+        graph_mode: Optional[str] = "grounded_bridge_ce",
+        graph_exp_weight: Optional[float] = 2.0,
+        use_temporal_operator: Optional[bool] = True,
+        must_be_effective: Optional[bool] = False,
+    ):
+        """RQ4: Đánh giá độ trung thực RAG trên đúng kiến trúc VietLawBERT Full (Hybrid + Cross-Encoder + Graph w* + Temporal).
+
+        Truy xuất đúng 1 lần theo cấu hình tốt nhất, truyền thẳng ngữ cảnh vào `LegalGenerator.ask(...)`,
+        rồi chấm bằng `LegalLLMJudge` 7 trường JSON và xuất song song CSV + JSON minh chứng.
         """
-        logger.info("=== Đang thực thi RQ4: Đánh giá độ trung thực với LegalGenerator + LLM-as-a-Judge ===")
-        test_samples = self._eval_pool_samples[:n_samples]
+        logger.info("=== Đang thực thi RQ4: Đánh giá độ trung thực VietLawBERT Full + LLM-as-a-Judge ===")
+        test_samples = self._select_rq4_stratified_samples(n_samples=n_samples, split=split, seed=42)
 
+        from collections import Counter
         from database.qdrant_client import QdrantClientWrapper
         from rag.es_retriever import LegalElasticsearchRetriever
         from rag.generator import LegalGenerator
         from rag.retriever import LegalHybridRetriever
 
+        comp = Counter(f"{s.get('dataset', '')}:{s.get('drift_status', '')}" for s in test_samples)
+        logger.info("RQ4 phân tầng (%d câu, split=%s): %s", len(test_samples), split, dict(comp))
+
         qdrant = QdrantClientWrapper(host=config.QDRANT_HOST, port=config.QDRANT_PORT)
         es = LegalElasticsearchRetriever(hosts=[config.ES_HOST], index_name=config.ES_INDEX_NAME)
-        encoder = SentenceTransformer(config.BASE_MODEL_NAME, device=self.device)
-        retriever = LegalHybridRetriever(qdrant_wrapper=qdrant, es_retriever=es, encoder_model=encoder)
+        encoder = SentenceTransformer(self.model_path, device=self.device)
+        eff_reranker = reranker_model if reranker_model is not None else getattr(config, "RERANKER_MODEL", "")
+        eff_graph_mode = graph_mode or getattr(config, "GRAPH_EXP_MODE", "grounded_bridge_ce")
+        eff_graph_weight = float(graph_exp_weight) if graph_exp_weight is not None else float(getattr(config, "GRAPH_EXP_WEIGHT", 2.0))
+        eff_temp_op = True if use_temporal_operator is None else bool(use_temporal_operator)
+        eff_mbe = False if must_be_effective is None else bool(must_be_effective)
+
+        retriever = LegalHybridRetriever(
+            qdrant_wrapper=qdrant,
+            es_retriever=es,
+            encoder_model=encoder,
+            reranker_model=eff_reranker,
+        )
         generator = LegalGenerator(retriever=retriever)
 
         judge = LegalLLMJudge()
@@ -991,13 +1194,25 @@ class ScientificBenchmarkRunner:
         failed_count = 0
 
         for s in test_samples:
-            cands = retriever.retrieve(s["query"], top_k=5)
+            cands = retriever.retrieve(
+                s["query"],
+                top_k=5,
+                must_be_effective=eff_mbe,
+                use_expansion=True,
+                graph_exp_mode=eff_graph_mode,
+                graph_exp_weight=eff_graph_weight,
+                use_temporal_operator=eff_temp_op,
+            )
             real_answer = ""
             gen_error = ""
+            model_used = ""
+            attr_score: Any = ""
             try:
-                gen_res = generator.ask(s["query"], top_k=5)
+                gen_res = generator.ask(s["query"], top_k=5, contexts=cands)
                 if isinstance(gen_res, dict):
                     real_answer = str(gen_res.get("answer") or "").strip()
+                    model_used = str(gen_res.get("model_used") or "").strip()
+                    attr_score = gen_res.get("attribution_score", "")
                     if gen_res.get("contexts"):
                         cands = gen_res["contexts"]
                 else:
@@ -1013,17 +1228,33 @@ class ScientificBenchmarkRunner:
 
             rag_outputs.append(
                 {
+                    "qid": s.get("qid") or s.get("benchmark_id") or s.get("id") or "",
+                    "dataset": s.get("dataset") or "",
+                    "drift_status": s.get("drift_status") or s.get("nhan_drift") or "",
                     "query": s["query"],
                     "answer": real_answer,
                     "retrieved_contexts": cands,
+                    "model_used": model_used,
+                    "attribution_score": attr_score,
                     "generation_failed": bool(gen_error or real_answer.startswith("[GENERATION_UNAVAILABLE]")),
                 }
             )
 
         summary_csv = out_path / "rq4_llm_judge_summary.csv"
         judge_detail_csv = out_path / "rq4_llm_judge_sample_details.csv"
-        summary = judge.evaluate_benchmark_results(rag_outputs, output_csv=judge_detail_csv)
+        judge_detail_json = out_path / "rq4_llm_judge_sample_details.json"
+        summary = judge.evaluate_benchmark_results(
+            rag_outputs,
+            output_csv=judge_detail_csv,
+            output_json=judge_detail_json,
+        )
         summary["Generation_Failed_Samples"] = failed_count
+        summary["Split"] = split
+        summary["Dataset_Composition"] = "; ".join(f"{k}={v}" for k, v in sorted(comp.items()))
+        summary["Reranker_Model"] = eff_reranker or "None"
+        summary["Graph_Mode"] = eff_graph_mode
+        summary["Graph_Weight"] = eff_graph_weight
+        summary["Temporal_Operator"] = eff_temp_op
 
         with open(summary_csv, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=list(summary.keys()))
@@ -1087,7 +1318,17 @@ def main():
     elif args.rq == "3":
         runner.evaluate_rq3_latency_ablation(out_p)
     elif args.rq == "4":
-        runner.evaluate_rq4_groundedness(out_p, n_samples=args.n_samples or 50)
+        rq4_split = "test" if args.split == "all" else args.split
+        runner.evaluate_rq4_groundedness(
+            out_p,
+            n_samples=args.n_samples or 50,
+            split=rq4_split,
+            reranker_model="BAAI/bge-reranker-v2-m3" if args.reranker is None else args.reranker,
+            graph_mode=args.graph_mode or "grounded_bridge_ce",
+            graph_exp_weight=2.0 if args.graph_weight is None else args.graph_weight,
+            use_temporal_operator=True if temp_op is None else temp_op,
+            must_be_effective=False if mbe is None else mbe,
+        )
     elif args.rq == "vlqa":
         prefix = "p4_vlqa" if args.split == "all" else f"p4_vlqa_{args.split}"
         runner.evaluate_rq_vlqa_external(

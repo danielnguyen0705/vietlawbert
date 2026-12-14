@@ -1,0 +1,5 @@
+﻿So_Sanh,Delta_NDCG@10,Delta_CI95,p_perm_NDCG@10,p_wilcoxon_NDCG@10,p_mcnemar_Hit@10,p_mcnemar_Comp@10,p_perm_Holm
+Hybrid vs Dense-only,-0.0296,"[-0.0651, 0.0048]",1.0849e-01,7.6051e-02,1.0000e+00,2.5000e-01,2.1698e-01
+Hybrid+Graph vs Hybrid,0.1282,"[0.0586, 0.1950]",5.9994e-04,8.6128e-04,7.0312e-02,3.9062e-03,1.7998e-03
+Hybrid+Reranker vs Hybrid,0.1379,"[0.0679, 0.2084]",1.9998e-04,2.4746e-04,7.0312e-02,3.9062e-03,7.9992e-04
+Hybrid+Graph vs Hybrid+Reranker,-0.0096,"[-0.0332, 0.0139]",5.5914e-01,4.9822e-01,1.0000e+00,1.0000e+00,5.5914e-01

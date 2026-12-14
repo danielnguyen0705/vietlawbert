@@ -1,11 +1,11 @@
 ﻿Che_Do,Nhom,N,Hit@10,NDCG@10,Set_Recall@10,Completeness@10
-Sparse-only (BM25),reference,46,0.2391,0.107,0.1304,0.0217
-Sparse-only (BM25),temporal,73,0.1096,0.059,0.0616,0.0137
-Dense-only (MRL),reference,46,0.587,0.2944,0.3587,0.1304
-Dense-only (MRL),temporal,73,0.4384,0.2172,0.2671,0.0959
-Hybrid (RRF),reference,46,0.5435,0.2664,0.3261,0.1087
-Hybrid (RRF),temporal,73,0.3973,0.1922,0.226,0.0548
-Hybrid + Reranker,reference,46,0.7174,0.4029,0.4565,0.1957
-Hybrid + Reranker,temporal,73,0.4521,0.2628,0.2877,0.1233
-Hybrid + Graph (Full),reference,46,0.3478,0.1171,0.2065,0.0652
-Hybrid + Graph (Full),temporal,73,0.2877,0.1483,0.1918,0.0959
+Sparse-only (BM25),reference,72,0.1944,0.0901,0.1042,0.0139
+Sparse-only (BM25),temporal,74,0.0946,0.0479,0.0541,0.0135
+Dense-only (MRL),reference,72,0.4861,0.2426,0.2917,0.0972
+Dense-only (MRL),temporal,74,0.4189,0.1949,0.25,0.0811
+Hybrid (RRF),reference,72,0.4444,0.2239,0.2639,0.0833
+Hybrid (RRF),temporal,74,0.3649,0.1664,0.2027,0.0405
+Hybrid + Reranker,reference,72,0.5972,0.3229,0.3611,0.125
+Hybrid + Reranker,temporal,74,0.4865,0.2609,0.2905,0.0946
+Hybrid + Graph (Full),reference,72,0.625,0.3129,0.3681,0.1111
+Hybrid + Graph (Full),temporal,74,0.5,0.2638,0.3311,0.1622

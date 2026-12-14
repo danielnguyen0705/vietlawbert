@@ -19,7 +19,7 @@ import argparse
 from pathlib import Path
 from dotenv import load_dotenv
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_DIR = _REPO_ROOT / "src"
 for _p in (str(_REPO_ROOT), str(_SRC_DIR)):
     if _p not in sys.path:

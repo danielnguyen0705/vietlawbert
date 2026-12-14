@@ -11,7 +11,7 @@ Liên kết nguồn dữ liệu:
   `rerankgate_vlqa_test.csv`, `p4_*_test_external_numbers.csv` sau sửa thang Sigmoid).
 
 Cách chạy:
-    python3 scripts/plot_thesis_figures.py
+    PYTHONPATH=src python3 -m benchmark.plot_figures
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = ROOT / "outputs" / "benchmark" / "results"
 ARTIFACTS_DIR = ROOT / "outputs" / "artifacts"
 IMG_DIR = ROOT / "img"
@@ -555,35 +555,40 @@ def plot_fig_4_7_w_sensitivity_2curves() -> None:
     w_labels = [r["w_exp"] for r in ce]
     x = np.arange(len(w_labels))
 
-    for ax, metric, ylabel, title in [
-        (ax1, "NDCG@10", "NDCG@10 (GraphMH-dev)", "A. Độ nhạy NDCG@10 theo trọng số đồ thị w"),
-        (ax2, "Completeness@10", "Completeness@10 (GraphMH-dev)", "B. Độ nhạy Độ phủ trọn bộ (Completeness@10) theo w"),
+    for ax, metric, ylabel, title, base_val in [
+        (ax1, "NDCG@10", "NDCG@10 (GraphMH-dev)", "A. Độ nhạy NDCG@10 theo trọng số đồ thị w", 0.3045),
+        (ax2, "Completeness@10", "Completeness@10 (GraphMH-dev)", "B. Độ nhạy Độ phủ trọn bộ (Completeness@10) theo w", 0.1887),
     ]:
         ce_y = [float(r[metric]) for r in ce]
+        wr_y = [float(r[metric]) for r in wrrf] if (wrrf and len(wrrf) == len(ce)) else []
+        all_y = ce_y + wr_y + [base_val]
+        yrange = max(all_y) - min(all_y) + 1e-6
+
+        ax.axhline(base_val, color=SLATE, ls="-.", lw=1.3, alpha=0.85, label=f"Mốc Stage-2 CE không đồ thị ({base_val:.4f})")
         ax.plot(x, ce_y, marker="o", lw=2.5, ms=7.5, color=NAVY, label="Grounded-Bridge CE (Đề xuất)")
         for xi, yi in zip(x, ce_y):
-            ax.text(xi, yi + 0.008, f"{yi:.4f}", ha="center", fontsize=8.4, fontweight="bold", color=NAVY)
+            ax.text(xi, yi + 0.045 * yrange, f"{yi:.4f}", ha="center", fontsize=8.4, fontweight="bold", color=NAVY)
 
-        if wrrf and len(wrrf) == len(ce):
-            wr_y = [float(r[metric]) for r in wrrf]
+        if wr_y:
             ax.plot(x, wr_y, marker="s", lw=2.0, ms=6.5, ls="--", color=AMBER, label="Weighted-RRF (Đối chiếu)")
             for xi, yi in zip(x, wr_y):
-                ax.text(xi, yi - 0.018, f"{yi:.4f}", ha="center", fontsize=8.0, color=AMBER)
+                ax.text(xi, yi - 0.085 * yrange, f"{yi:.4f}", ha="center", fontsize=8.0, color=AMBER)
 
         star_idx = next((i for i, r in enumerate(ce) if r.get("Selected_w_star") == "YES"), None)
         if star_idx is not None:
             ax.axvline(star_idx, color=CORAL, ls=":", lw=1.6, label=f"Điểm tối ưu w* = {w_labels[star_idx]}")
             ax.scatter([star_idx], [ce_y[star_idx]], s=140, color=CORAL, zorder=6)
 
+        ax.set_ylim(min(all_y) - 0.16 * yrange, max(all_y) + 0.15 * yrange)
         ax.set_xticks(x)
         ax.set_xticklabels(w_labels)
         ax.set_xlabel("Trọng số điều tiết đóng góp của đồ thị w")
         ax.set_ylabel(ylabel)
-        ax.set_title(title)
+        ax.set_title(title, pad=10)
         ax.grid(True, alpha=0.7)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.legend(loc="best", frameon=True)
+        ax.legend(loc="lower left", frameon=True, fontsize=8.2)
 
     n_dev = ce[0].get("N", "?")
     fig.suptitle(f"Phân tích độ nhạy trọng số đồ thị w trên tập GraphMH-dev (N = {n_dev}, 0% rò rỉ sang test)", fontsize=13, fontweight="bold", y=1.01)
@@ -591,16 +596,190 @@ def plot_fig_4_7_w_sensitivity_2curves() -> None:
     _save(fig, "fig_4_7_w_sensitivity_2curves.png")
 
 
+def plot_fig_4_2_tsne_representation() -> None:
+    """Hình 4.2 (RQ1): Trực quan hóa t-SNE 2D không gian biểu diễn theo cụm Chương (BM25-neg vs. HIN-RWR)."""
+    p = RESULTS_DIR / "rq1_tsne_embeddings.json"
+    if not p.exists():
+        print("[WAIT] Chưa có rq1_tsne_embeddings.json (chạy PYTHONPATH=src python3 -m benchmark.representation_geometry)")
+        return
+    data = json.loads(p.read_text(encoding="utf-8"))
+    models = data.get("models", {})
+    m_bm25 = "VietLawBERT-MRL (BM25-neg)"
+    m_hin = "VietLawBERT-MRL (HIN-RWR + SupCon)"
+    if m_bm25 not in models or m_hin not in models:
+        return
+
+    clusters = data.get("clusters", [])
+    labels = data.get("labels", [])
+    palette = ["#1C4587", "#C0392B", "#2E7D32", "#D97706", "#7C3AED", "#0891B2", "#DB2777", "#475569"]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.6))
+    for ax, m_key, title in [
+        (ax1, m_bm25, "A. BM25 Hard Negatives (lát d = 256)"),
+        (ax2, m_hin, "B. VietLawBERT HIN-RWR + SupCon (lát d = 256)"),
+    ]:
+        pts = np.asarray(models[m_key]["d256"], dtype=float)
+        for ci, cname in enumerate(clusters):
+            mask = [i for i, l in enumerate(labels) if l == cname]
+            if not mask:
+                continue
+            parts = cname.split("_")
+            short_lbl = f"{parts[0][:14]}_{parts[-1]}" if len(parts) > 1 else cname[:18]
+            ax.scatter(
+                pts[mask, 0],
+                pts[mask, 1],
+                s=36,
+                alpha=0.84,
+                color=palette[ci % len(palette)],
+                edgecolors="white",
+                linewidths=0.4,
+                label=f"Cụm {ci + 1}: {short_lbl}",
+            )
+        ax.set_title(title)
+        ax.set_xlabel("t-SNE 1")
+        ax.set_ylabel("t-SNE 2")
+        ax.grid(True, alpha=0.55)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    ax2.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=8.3, frameon=True, title="Cụm Chương pháp lý")
+    fig.suptitle(
+        f"Hình 4.2: Trực quan hóa t-SNE không gian biểu diễn {data.get('n_samples', 0)} điều luật theo cụm Chương (RQ1)",
+        fontsize=12.8,
+        fontweight="bold",
+        y=1.01,
+    )
+    fig.tight_layout()
+    _save(fig, "fig_4_2_tsne_representation.png")
+
+
+def plot_fig_4_3b_silhouette_multi_slice() -> None:
+    """Hình 4.3b (RQ2): Chỉ số Cosine Silhouette theo cụm Chương qua 6 lát cắt MRL & khối SupCon [256:320]."""
+    rows = _read_csv(RESULTS_DIR / "rq2_silhouette_multi_slice.csv")
+    if not rows:
+        print("[WAIT] Chưa có rq2_silhouette_multi_slice.csv (chạy PYTHONPATH=src python3 -m benchmark.representation_geometry)")
+        return
+
+    slice_order = ["64", "128", "256", "512", "768", "1024", "off256[256:320]"]
+    model_specs = [
+        ("VietLawBERT-MRL (HIN-RWR + SupCon)", "VietLawBERT Hierarchy-Aware MRL (SupCon off256)", NAVY, "o", "-"),
+        ("VietLawBERT-FlatMRL (no SupCon)", "VietLawBERT FlatMRL (không SupCon)", AMBER, "s", "--"),
+        ("VietLawBERT-MRL (BM25-neg)", "VietLawBERT BM25-neg", SLATE, "^", ":"),
+    ]
+
+    fig, ax = plt.subplots(figsize=(11.5, 5.4))
+    x = np.arange(len(slice_order))
+    for m_key, label, col, mk, ls in model_specs:
+        m_map = {r["Slice"]: float(r["Cosine_Silhouette"]) for r in rows if r["Model"] == m_key}
+        if not m_map:
+            continue
+        ys = [m_map.get(s, np.nan) for s in slice_order]
+        ax.plot(x, ys, marker=mk, lw=2.3, ms=7.2, ls=ls, color=col, label=label)
+        for xi, yi in zip(x, ys):
+            if np.isnan(yi):
+                continue
+            if "FlatMRL" in m_key:
+                dy = -0.0045
+                va = "top"
+            elif "BM25" in m_key:
+                dy = 0.0038 if xi <= 2 else -0.0052
+                va = "bottom" if dy > 0 else "top"
+            else:
+                dy = 0.0038 if xi >= 3 else -0.0045
+                if xi == 0:
+                    dy = 0.0038
+                va = "bottom" if dy > 0 else "top"
+            ax.text(xi, yi + dy, f"{yi:.3f}", ha="center", va=va, fontsize=8.1, color=col, fontweight="bold")
+
+    ax.axvspan(5.55, 6.45, color="#EFF6FF", alpha=0.85, zorder=0)
+    ax.axvline(5.55, color=ROYAL, ls="--", lw=1.2)
+    ax.set_ylim(0.320, 0.422)
+    ax.set_xticks(x)
+    ax.set_xticklabels(["d=64", "d=128", "d=256", "d=512", "d=768", "d=1024", "SupCon\n[256:320]"], fontsize=9.5)
+    ax.set_xlabel("Lát cắt số chiều MRL và phân không gian điều chuẩn phân cấp")
+    ax.set_ylabel("Cosine Silhouette Score (theo cụm Chương)")
+    ax.set_title("RQ2: Chất lượng phân cụm phân cấp pháp lý (Silhouette Score) qua 6 lát cắt MRL & khối SupCon [256:320]", pad=10)
+    ax.grid(True, alpha=0.65)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="best", frameon=True)
+    fig.tight_layout()
+    _save(fig, "fig_4_3b_silhouette_multi_slice.png")
+
+
+def plot_fig_4_8_multihop_test_final() -> None:
+    """Hình 4.8: Kết quả độc lập trên GraphMH-test (N = 146) tổng thể và tách nhánh Temporal vs. Reference."""
+    overall = _read_csv(RESULTS_DIR / "p4_multihop_test_external_numbers.csv")
+    subgroups = _read_csv(RESULTS_DIR / "p4_multihop_test_subgroups.csv")
+    if not overall or not subgroups:
+        return
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.6, 5.4))
+
+    # Panel A: Tổng thể GraphMH-test (N=146)
+    modes = [r["Che_Do"] for r in overall]
+    hits = [float(r["Hit@10"]) for r in overall]
+    ndcgs = [float(r["NDCG@10"]) for r in overall]
+    comps = [float(r["Completeness@10"]) for r in overall]
+    x = np.arange(len(modes))
+    w = 0.26
+    b1 = ax1.bar(x - w, hits, width=w, color=SKY, label="Hit@10")
+    b2 = ax1.bar(x, ndcgs, width=w, color=NAVY, label="NDCG@10")
+    b3 = ax1.bar(x + w, comps, width=w, color=EMERALD, label="Completeness@10")
+    for bars in (b1, b2, b3):
+        for bar in bars:
+            v = bar.get_height()
+            ax1.text(bar.get_x() + bar.get_width() / 2, v + 0.012, f"{v:.3f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(modes, rotation=16, ha="right", fontsize=8.8)
+    ax1.set_ylim(0, 0.72)
+    ax1.set_ylabel("Điểm đánh giá (N = 146 truy vấn đa bước)")
+    ax1.set_title("A. Tổng thể GraphMH-test (w* = 2.0 khóa từ dev)")
+    ax1.grid(axis="y", alpha=0.7)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+    ax1.legend(loc="upper left", ncol=3, frameon=True, fontsize=8.4)
+
+    # Panel B: Tách nhánh Temporal (N=74) vs Reference (N=72) cho Completeness@10
+    temp_map = {r["Che_Do"]: float(r["Completeness@10"]) for r in subgroups if r["Nhom"] == "temporal"}
+    ref_map = {r["Che_Do"]: float(r["Completeness@10"]) for r in subgroups if r["Nhom"] == "reference"}
+    t_vals = [temp_map.get(m, 0.0) for m in modes]
+    r_vals = [ref_map.get(m, 0.0) for m in modes]
+    w2 = 0.34
+    bt = ax2.bar(x - w2 / 2, t_vals, width=w2, color=CORAL, label="Nhánh Temporal (N = 74)")
+    br = ax2.bar(x + w2 / 2, r_vals, width=w2, color=ROYAL, label="Nhánh Reference (N = 72)")
+    for bars in (bt, br):
+        for bar in bars:
+            v = bar.get_height()
+            ax2.text(bar.get_x() + bar.get_width() / 2, v + 0.005, f"{v:.3f}", ha="center", va="bottom", fontsize=8.2, fontweight="bold")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(modes, rotation=16, ha="right", fontsize=8.8)
+    ax2.set_ylim(0, 0.22)
+    ax2.set_ylabel("Completeness@10 (tìm đủ cả 2 văn bản nguồn)")
+    ax2.set_title("B. Độ phủ trọn bộ theo từng nhánh (Temporal +71,5% nhờ đồ thị)")
+    ax2.grid(axis="y", alpha=0.7)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+    ax2.legend(loc="upper left", frameon=True, fontsize=8.8)
+
+    fig.suptitle("Đánh giá độc lập trên bộ kiểm chuẩn đa bước GraphMH-test (N = 146, 0% rò rỉ)", fontsize=13, fontweight="bold", y=1.01)
+    fig.tight_layout()
+    _save(fig, "fig_4_8_multihop_test_final.png")
+
+
 def main() -> None:
     print(f"=== SINH BIỂU ĐỒ KHÓA LUẬN VIETLAWBERT -> {IMG_DIR} ===")
     plot_fig_3_3_hin_distribution()
     plot_fig_4_1_master_baselines()
     plot_fig_4_2_rq1_negative_mining()
+    plot_fig_4_2_tsne_representation()
     plot_fig_4_3_rq2_mrl_pareto()
+    plot_fig_4_3b_silhouette_multi_slice()
     plot_fig_4_4_vlqa_ablation_and_latency()
     plot_fig_4_5_rerank_gate_method_a()
     plot_fig_4_6_rq4_llm_judge()
     plot_fig_4_7_w_sensitivity_2curves()
+    plot_fig_4_8_multihop_test_final()
     print("=== HOÀN TẤT ===")
 
 

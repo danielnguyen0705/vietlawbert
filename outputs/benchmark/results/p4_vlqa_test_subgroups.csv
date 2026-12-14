@@ -3,4 +3,4 @@ Sparse-only (BM25),default,1734,0.5087,0.3688,0.4882,0.4677
 Dense-only (MRL),default,1734,0.718,0.5149,0.688,0.6592
 Hybrid (RRF),default,1734,0.7163,0.5075,0.6867,0.658
 Hybrid + Reranker,default,1734,0.7982,0.602,0.7673,0.7376
-Hybrid + Graph (Full),default,1734,0.3212,0.1693,0.3048,0.2895
+Hybrid + Graph (Full),default,1734,0.8057,0.5593,0.7794,0.7537

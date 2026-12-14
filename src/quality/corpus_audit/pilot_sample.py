@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-scripts/make_pilot_sample.py
-============================
+src/quality/corpus_audit/pilot_sample.py
+========================================
 Lấy mẫu NGẪU NHIÊN PHÂN TẦNG ~5.000 văn bản từ kho crawl (chỉ đọc) phục vụ chạy
 thử cục bộ (CLAUDE.md §IV: Tầng 1, ~5.000 mẫu). seed=42 (tất định).
 
@@ -26,7 +26,7 @@ import random
 import sys
 from collections import Counter
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 _SRC = os.path.join(_ROOT, "src")
 for _p in (_ROOT, _SRC):
     if _p not in sys.path:
