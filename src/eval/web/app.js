@@ -1,23 +1,25 @@
 (function () {
   "use strict";
 
-  const ERROR_TAGS = [
-    { code: "NONE", desc: "Không có lỗi đáng kể" },
-    { code: "E1", desc: "E1: Sai cấp/thẩm quyền (TW vs Địa phương)" },
-    { code: "E2", desc: "E2: Sai chế tài/mức phạt" },
-    { code: "E3", desc: "E3: Sai điều/khoản chi tiết" },
-    { code: "E4", desc: "E4: Sai phiên bản văn bản (gốc vs sửa đổi/VBHN)" },
-    { code: "E5", desc: "E5: Lệch lĩnh vực do trùng từ khóa" },
-    { code: "E6", desc: "E6: Sai loại văn bản" },
-    { code: "E7", desc: "E7: Sai mốc hiệu lực / nhầm ngày hiệu lực" },
-    { code: "E8", desc: "E8: Sai loại yêu cầu câu hỏi" },
-    { code: "E9", desc: "E9: Thiếu chi tiết / cắt cụt" },
-    { code: "E10", desc: "E10: Không truy hồi được căn cứ liên quan" }
-  ];
+  const ERROR_LABELS = {
+    NONE: "Không có sai sót đáng kể",
+    E1: "Lỗi 1 (Nhầm cấp ban hành trung ương hoặc địa phương)",
+    E2: "Lỗi 2 (Nhầm chế tài hoặc mức xử phạt)",
+    E3: "Lỗi 3 (Nhầm số điều hoặc khoản cụ thể)",
+    E4: "Lỗi 4 (Nhầm phiên bản văn bản gốc, văn bản sửa đổi hoặc văn bản hợp nhất)",
+    E5: "Lỗi 5 (Lạc lĩnh vực do trùng từ khóa)",
+    E6: "Lỗi 6 (Nhầm loại văn bản quy phạm pháp luật)",
+    E7: "Lỗi 7 (Nhầm mốc hiệu lực hoặc hiểu nhầm ngày bắt đầu hiệu lực thành ngày hết hiệu lực)",
+    E8: "Lỗi 8 (Hiểu sai yêu cầu của người hỏi)",
+    E9: "Lỗi 9 (Trình bày thiếu chi tiết hoặc nội dung bị cắt cụt)",
+    E10: "Lỗi 10 (Không tìm thấy căn cứ pháp lý liên quan)"
+  };
 
   const state = {
-    sheets: [],
-    currentSheet: "",
+    mode: "server",
+    webhookUrl: "",
+    code: "",
+    reviewerLabel: "",
     items: [],
     currentIndex: 0,
     filter: "all",
@@ -27,121 +29,190 @@
       human_precision: "",
       human_error_tags: [],
       human_note: ""
-    },
-    saving: false
+    }
   };
 
   const els = {
-    sheetSelect: document.getElementById("sheetSelect"),
+    loginView: document.getElementById("loginView"),
+    appView: document.getElementById("appView"),
+    loginForm: document.getElementById("loginForm"),
+    codeInput: document.getElementById("codeInput"),
+    loginError: document.getElementById("loginError"),
+    loginBtn: document.getElementById("loginBtn"),
+    reviewerLabel: document.getElementById("reviewerLabel"),
     progressText: document.getElementById("progressText"),
     progressFill: document.getElementById("progressFill"),
-    downloadLink: document.getElementById("downloadLink"),
+    guideBtn: document.getElementById("guideBtn"),
+    submitAllBtn: document.getElementById("submitAllBtn"),
+    logoutBtn: document.getElementById("logoutBtn"),
     questionPills: document.getElementById("questionPills"),
     prevBtn: document.getElementById("prevBtn"),
     nextBtn: document.getElementById("nextBtn"),
-    emptyState: document.getElementById("emptyState"),
-    sampleContent: document.getElementById("sampleContent"),
     metaOrder: document.getElementById("metaOrder"),
-    metaQid: document.getElementById("metaQid"),
-    metaDataset: document.getElementById("metaDataset"),
-    metaDrift: document.getElementById("metaDrift"),
+    metaDone: document.getElementById("metaDone"),
     queryText: document.getElementById("queryText"),
     contextCount: document.getElementById("contextCount"),
+    toggleAllCtxBtn: document.getElementById("toggleAllCtxBtn"),
     contextList: document.getElementById("contextList"),
     answerText: document.getElementById("answerText"),
     saveStatus: document.getElementById("saveStatus"),
-    errorTagGrid: document.getElementById("errorTagGrid"),
+    faithSelect: document.getElementById("faithSelect"),
+    relSelect: document.getElementById("relSelect"),
+    precSelect: document.getElementById("precSelect"),
+    errorSelect: document.getElementById("errorSelect"),
+    selectedErrors: document.getElementById("selectedErrors"),
     noteInput: document.getElementById("noteInput"),
     saveBtn: document.getElementById("saveBtn"),
     saveNextBtn: document.getElementById("saveNextBtn"),
-    rubricBtn: document.getElementById("rubricBtn"),
-    rubricModal: document.getElementById("rubricModal"),
-    rubricBackdrop: document.getElementById("rubricBackdrop"),
-    closeRubricBtn: document.getElementById("closeRubricBtn"),
-    rubricContent: document.getElementById("rubricContent")
+    guideModal: document.getElementById("guideModal"),
+    guideBackdrop: document.getElementById("guideBackdrop"),
+    closeGuideBtn: document.getElementById("closeGuideBtn"),
+    submitModal: document.getElementById("submitModal"),
+    submitBackdrop: document.getElementById("submitBackdrop"),
+    closeSubmitBtn: document.getElementById("closeSubmitBtn"),
+    submitSummaryText: document.getElementById("submitSummaryText"),
+    submitResultText: document.getElementById("submitResultText"),
+    confirmSubmitBtn: document.getElementById("confirmSubmitBtn")
   };
+
+  function storageKey(code) {
+    return "luat_eval_grades_v1_" + code.toUpperCase();
+  }
+
+  function loadLocalCache(code) {
+    try {
+      const raw = localStorage.getItem(storageKey(code));
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveLocalCache(code, item) {
+    try {
+      const cache = loadLocalCache(code);
+      cache[String(item.sample_id)] = {
+        human_faithfulness: item.human_faithfulness,
+        human_relevance: item.human_relevance,
+        human_precision: item.human_precision,
+        human_error_tags: item.human_error_tags,
+        human_note: item.human_note
+      };
+      localStorage.setItem(storageKey(code), JSON.stringify(cache));
+    } catch (_) {}
+  }
+
+  async function sha256Prefix(text) {
+    const buf = new TextEncoder().encode(text.trim().toUpperCase());
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    return hex.slice(0, 24);
+  }
+
+  function isItemComplete(it) {
+    return Boolean(it.human_faithfulness && it.human_relevance && it.human_precision);
+  }
 
   function setStatus(text, kind) {
     els.saveStatus.textContent = text;
     els.saveStatus.className = "save-status" + (kind ? " " + kind : "");
   }
 
-  async function apiJson(url, options) {
-    const res = await fetch(url, options);
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || "Yêu cầu thất bại.");
+  function showLoginError(msg) {
+    els.loginError.textContent = msg;
+    els.loginError.classList.remove("hidden");
+  }
+
+  async function detectRuntimeConfig() {
+    try {
+      const res = await fetch("./api/config", { cache: "no-store" });
+      if (res.ok) {
+        const cfg = await res.json();
+        state.mode = cfg.mode || "server";
+        state.webhookUrl = cfg.webhook_url || "";
+        return;
+      }
+    } catch (_) {}
+
+    try {
+      const res = await fetch("./config.json", { cache: "no-store" });
+      if (res.ok) {
+        const cfg = await res.json();
+        state.mode = "static";
+        state.webhookUrl = cfg.webhook_url || "";
+        return;
+      }
+    } catch (_) {}
+
+    state.mode = "static";
+  }
+
+  async function loadSessionByCode(rawCode) {
+    const code = String(rawCode || "").trim().toUpperCase();
+    if (!code) {
+      throw new Error("Vui lòng nhập mã truy cập được cấp.");
     }
-    return data;
-  }
 
-  function renderErrorTagButtons() {
-    els.errorTagGrid.innerHTML = "";
-    ERROR_TAGS.forEach((t) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "tag-chip";
-      btn.dataset.code = t.code;
-      btn.textContent = t.code;
-      btn.title = t.desc;
-      btn.addEventListener("click", () => toggleErrorTag(t.code));
-      els.errorTagGrid.appendChild(btn);
-    });
-  }
-
-  function syncDraftControls() {
-    document.querySelectorAll(".score-group").forEach((group) => {
-      const field = group.dataset.field;
-      const val = state.draft[field];
-      group.querySelectorAll(".score-btn").forEach((btn) => {
-        btn.classList.toggle("selected", btn.dataset.val === val);
-      });
-    });
-
-    const tagSet = new Set(state.draft.human_error_tags);
-    els.errorTagGrid.querySelectorAll(".tag-chip").forEach((btn) => {
-      btn.classList.toggle("selected", tagSet.has(btn.dataset.code));
-    });
-
-    els.noteInput.value = state.draft.human_note || "";
-  }
-
-  function toggleErrorTag(code) {
-    let tags = [...state.draft.human_error_tags];
-    if (code === "NONE") {
-      tags = tags.includes("NONE") ? [] : ["NONE"];
+    let data;
+    if (state.mode === "server") {
+      const res = await fetch(`./api/session?code=${encodeURIComponent(code)}`, { cache: "no-store" });
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error(body.error || "Mã truy cập không đúng.");
+      }
+      data = body;
     } else {
-      tags = tags.filter((x) => x !== "NONE");
-      if (tags.includes(code)) {
-        tags = tags.filter((x) => x !== code);
-      } else {
-        tags.push(code);
+      const hash = await sha256Prefix(code);
+      const res = await fetch(`./data/${hash}.json`, { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error("Mã truy cập không đúng. Vui lòng kiểm tra lại mã bạn được gửi.");
       }
+      data = await res.json();
+      const cache = loadLocalCache(code);
+      (data.items || []).forEach((it) => {
+        const saved = cache[String(it.sample_id)];
+        if (saved) {
+          it.human_faithfulness = saved.human_faithfulness || "";
+          it.human_relevance = saved.human_relevance || "";
+          it.human_precision = saved.human_precision || "";
+          it.human_error_tags = Array.isArray(saved.human_error_tags) ? saved.human_error_tags : [];
+          it.human_note = saved.human_note || "";
+          it.completed = isItemComplete(it);
+        }
+      });
     }
-    state.draft.human_error_tags = tags;
-    syncDraftControls();
-    persistCurrentGrade(false);
+
+    state.code = code;
+    state.reviewerLabel = data.reviewer_label || "Người đánh giá";
+    state.items = data.items || [];
+
+    els.reviewerLabel.textContent = state.reviewerLabel;
+    els.loginView.classList.add("hidden");
+    els.appView.classList.remove("hidden");
+
+    const url = new URL(window.location.href);
+    url.searchParams.set("ma", code);
+    window.history.replaceState({}, "", url.toString());
+
+    updateProgress();
+    const firstPending = state.items.findIndex((it) => !isItemComplete(it));
+    selectItem(firstPending >= 0 ? firstPending : 0);
   }
 
-  function updateProgress(completed, total) {
+  function updateProgress() {
+    const total = state.items.length;
+    const completed = state.items.filter(isItemComplete).length;
     const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
-    els.progressText.textContent = `${completed} / ${total} đã chấm (${pct}%)`;
+    els.progressText.textContent = `Đã chấm ${completed} / ${total} câu (${pct}%)`;
     els.progressFill.style.width = `${pct}%`;
-
-    const opt = Array.from(els.sheetSelect.options).find((o) => o.value === state.currentSheet);
-    if (opt) {
-      const meta = state.sheets.find((s) => s.name === state.currentSheet);
-      if (meta) {
-        meta.completed = completed;
-        opt.textContent = `${meta.label} (${completed}/${total})`;
-      }
-    }
   }
 
   function visibleIndices() {
     const out = [];
     state.items.forEach((it, idx) => {
-      if (state.filter === "pending" && it.completed) return;
+      if (state.filter === "pending" && isItemComplete(it)) return;
       out.push(idx);
     });
     return out;
@@ -149,16 +220,31 @@
 
   function renderPills() {
     els.questionPills.innerHTML = "";
-    const indices = visibleIndices();
-    indices.forEach((idx) => {
+    visibleIndices().forEach((idx) => {
       const it = state.items[idx];
+      const done = isItemComplete(it);
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "pill" + (it.completed ? " done" : "") + (idx === state.currentIndex ? " active" : "");
+      btn.className = "pill" + (done ? " done" : "") + (idx === state.currentIndex ? " active" : "");
       btn.textContent = String(it.order);
-      btn.title = `Câu ${it.order} — ${it.qid || it.sample_id}` + (it.completed ? " (Đã chấm)" : " (Chưa chấm)");
+      btn.title = `Câu ${it.order}` + (done ? " (Đã chấm xong)" : " (Chưa chấm xong)");
       btn.addEventListener("click", () => selectItem(idx));
       els.questionPills.appendChild(btn);
+    });
+  }
+
+  function updateToggleAllButton() {
+    const cards = Array.from(els.contextList.querySelectorAll("details.ctx-card"));
+    if (!cards.length) {
+      els.toggleAllCtxBtn.classList.add("hidden");
+      return;
+    }
+    els.toggleAllCtxBtn.classList.remove("hidden");
+    const allOpen = cards.every((d) => d.open);
+    els.toggleAllCtxBtn.textContent = allOpen ? "Thu gọn tất cả" : "Mở tất cả";
+    cards.forEach((d) => {
+      const hint = d.querySelector(".ctx-toggle-hint");
+      if (hint) hint.textContent = d.open ? "Thu gọn" : "Xem nội dung";
     });
   }
 
@@ -167,50 +253,64 @@
     els.contextCount.textContent = `${contexts.length} đoạn`;
     if (!contexts.length) {
       const empty = document.createElement("div");
-      empty.className = "empty-state";
-      empty.textContent = "Không có đoạn ngữ cảnh nào cho mẫu này.";
+      empty.className = "empty-box";
+      empty.textContent = "Không có đoạn văn bản pháp luật nào được đính kèm cho câu hỏi này.";
       els.contextList.appendChild(empty);
+      updateToggleAllButton();
       return;
     }
 
     contexts.forEach((c) => {
-      const card = document.createElement("div");
+      const card = document.createElement("details");
       card.className = "ctx-card";
 
-      const head = document.createElement("div");
-      head.className = "ctx-head";
+      const summary = document.createElement("summary");
+      summary.className = "ctx-summary";
 
       const idxEl = document.createElement("span");
       idxEl.className = "ctx-idx";
       idxEl.textContent = `Đoạn ${c.index}`;
-      head.appendChild(idxEl);
+      summary.appendChild(idxEl);
 
       if (c.doc_number) {
         const docEl = document.createElement("span");
         docEl.className = "ctx-doc";
-        docEl.textContent = `Văn bản: ${c.doc_number}`;
-        head.appendChild(docEl);
+        docEl.textContent = `Số hiệu văn bản: ${c.doc_number}`;
+        summary.appendChild(docEl);
       }
 
       if (c.hierarchy_path) {
         const hierEl = document.createElement("span");
         hierEl.className = "ctx-hier";
         hierEl.textContent = c.hierarchy_path;
-        head.appendChild(hierEl);
-      }
-      card.appendChild(head);
-
-      if (c.bridge) {
-        const bridgeEl = document.createElement("div");
-        bridgeEl.className = "ctx-alert ctx-alert-bridge";
-        bridgeEl.textContent = `Cầu nối đồ thị: ${c.bridge}`;
-        card.appendChild(bridgeEl);
+        summary.appendChild(hierEl);
       }
 
-      if (c.temporal_warning) {
+      if (c.effect_note) {
+        const pill = document.createElement("span");
+        pill.className = "ctx-warn-pill";
+        pill.textContent = "Có lưu ý hiệu lực";
+        summary.appendChild(pill);
+      }
+
+      const hintEl = document.createElement("span");
+      hintEl.className = "ctx-toggle-hint";
+      hintEl.textContent = "Xem nội dung";
+      summary.appendChild(hintEl);
+
+      card.appendChild(summary);
+
+      if (c.related_note) {
+        const relEl = document.createElement("div");
+        relEl.className = "ctx-alert ctx-alert-info";
+        relEl.textContent = `Văn bản có liên quan: ${c.related_note}`;
+        card.appendChild(relEl);
+      }
+
+      if (c.effect_note) {
         const warnEl = document.createElement("div");
         warnEl.className = "ctx-alert ctx-alert-warn";
-        warnEl.textContent = `Cảnh báo hiệu lực Neo4j: ${c.temporal_warning}`;
+        warnEl.textContent = `Lưu ý về hiệu lực văn bản: ${c.effect_note}`;
         card.appendChild(warnEl);
       }
 
@@ -219,36 +319,58 @@
       body.textContent = c.content || "";
       card.appendChild(body);
 
+      card.addEventListener("toggle", updateToggleAllButton);
       els.contextList.appendChild(card);
+    });
+    updateToggleAllButton();
+  }
+
+  function renderSelectedErrors() {
+    els.selectedErrors.innerHTML = "";
+    state.draft.human_error_tags.forEach((code) => {
+      const row = document.createElement("div");
+      row.className = "selected-tag";
+
+      const label = document.createElement("span");
+      label.textContent = ERROR_LABELS[code] || code;
+      row.appendChild(label);
+
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "tag-remove";
+      rm.textContent = "Bỏ";
+      rm.addEventListener("click", () => {
+        state.draft.human_error_tags = state.draft.human_error_tags.filter((x) => x !== code);
+        renderSelectedErrors();
+        persistCurrentGrade(false);
+      });
+      row.appendChild(rm);
+
+      els.selectedErrors.appendChild(row);
     });
   }
 
+  function syncDraftControls() {
+    els.faithSelect.value = state.draft.human_faithfulness || "";
+    els.relSelect.value = state.draft.human_relevance || "";
+    els.precSelect.value = state.draft.human_precision || "";
+    els.errorSelect.value = "";
+    els.noteInput.value = state.draft.human_note || "";
+    renderSelectedErrors();
+  }
+
   function selectItem(idx) {
-    if (!state.items.length) {
-      els.emptyState.classList.remove("hidden");
-      els.sampleContent.classList.add("hidden");
-      return;
-    }
+    if (!state.items.length) return;
     const safeIdx = Math.max(0, Math.min(state.items.length - 1, idx));
     state.currentIndex = safeIdx;
     const item = state.items[safeIdx];
-
-    els.emptyState.classList.add("hidden");
-    els.sampleContent.classList.remove("hidden");
+    const done = isItemComplete(item);
 
     els.metaOrder.textContent = `Câu ${item.order} / ${state.items.length}`;
-    els.metaQid.textContent = `Mã: ${item.qid || item.sample_id}`;
-    els.metaDataset.textContent = item.dataset ? `Tập: ${item.dataset}` : "Tập: RQ4";
+    els.metaDone.textContent = done ? "Đã chấm đủ 3 tiêu chí" : "Chưa chấm xong";
+    els.metaDone.className = "badge " + (done ? "badge-done" : "badge-neutral");
 
-    const drift = item.drift_status || "Chưa phân loại";
-    els.metaDrift.textContent = `Phân tầng: ${drift}`;
-    els.metaDrift.className =
-      "badge " +
-      (drift.toLowerCase().includes("drift") || drift.toLowerCase().includes("temporal")
-        ? "badge-warn"
-        : "badge-info");
-
-    els.queryText.textContent = item.query || "(Trống)";
+    els.queryText.textContent = item.query || "(Không có nội dung câu hỏi)";
     renderContextCards(item.contexts || []);
     els.answerText.textContent = item.generated_answer || "(Chưa có câu trả lời)";
 
@@ -260,7 +382,7 @@
       human_note: item.human_note || ""
     };
     syncDraftControls();
-    setStatus(item.completed ? "Đã chấm đủ" : "Chưa hoàn tất", item.completed ? "ok" : "");
+    setStatus(done ? "Đã lưu đủ 3 điểm" : "Chưa hoàn tất", done ? "ok" : "");
 
     els.prevBtn.disabled = safeIdx === 0;
     els.nextBtn.disabled = safeIdx === state.items.length - 1;
@@ -268,36 +390,80 @@
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  async function pushRowsToGoogleSheet(rows) {
+    if (!state.webhookUrl) return { pushed: false };
+    await fetch(state.webhookUrl, {
+      method: "POST",
+      mode: "no-cors",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({
+        action: "save_batch",
+        code: state.code,
+        reviewer_label: state.reviewerLabel,
+        submitted_at: new Date().toISOString(),
+        rows: rows
+      })
+    });
+    return { pushed: true };
+  }
+
   async function persistCurrentGrade(advanceAfter) {
-    if (!state.currentSheet || !state.items.length) return;
+    if (!state.code || !state.items.length) return;
     const item = state.items[state.currentIndex];
-    state.draft.human_note = els.noteInput.value;
+    state.draft.human_faithfulness = els.faithSelect.value;
+    state.draft.human_relevance = els.relSelect.value;
+    state.draft.human_precision = els.precSelect.value;
+    state.draft.human_note = els.noteInput.value.trim();
 
+    item.human_faithfulness = state.draft.human_faithfulness;
+    item.human_relevance = state.draft.human_relevance;
+    item.human_precision = state.draft.human_precision;
+    item.human_error_tags = [...state.draft.human_error_tags];
+    item.human_note = state.draft.human_note;
+    item.completed = isItemComplete(item);
+
+    saveLocalCache(state.code, item);
     setStatus("Đang lưu...", "");
+
     try {
-      const res = await apiJson(`/api/sheet/${encodeURIComponent(state.currentSheet)}/save`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sample_id: item.sample_id,
-          human_faithfulness: state.draft.human_faithfulness,
-          human_relevance: state.draft.human_relevance,
-          human_precision: state.draft.human_precision,
-          human_error_tags: state.draft.human_error_tags,
-          human_note: state.draft.human_note
-        })
-      });
+      if (state.mode === "server") {
+        const res = await fetch("./api/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            code: state.code,
+            sample_id: item.sample_id,
+            human_faithfulness: item.human_faithfulness,
+            human_relevance: item.human_relevance,
+            human_precision: item.human_precision,
+            human_error_tags: item.human_error_tags,
+            human_note: item.human_note
+          })
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          throw new Error(body.error || "Không lưu được dữ liệu.");
+        }
+      }
 
-      item.human_faithfulness = state.draft.human_faithfulness;
-      item.human_relevance = state.draft.human_relevance;
-      item.human_precision = state.draft.human_precision;
-      item.human_error_tags = [...state.draft.human_error_tags];
-      item.human_note = state.draft.human_note;
-      item.completed = Boolean(res.item_completed);
+      if (state.webhookUrl && item.completed) {
+        pushRowsToGoogleSheet([
+          {
+            sample_id: item.sample_id,
+            human_faithfulness: item.human_faithfulness,
+            human_relevance: item.human_relevance,
+            human_precision: item.human_precision,
+            human_error_tags: item.human_error_tags.join(";"),
+            human_note: item.human_note
+          }
+        ]).catch(() => {});
+      }
 
-      updateProgress(res.completed, res.total);
+      updateProgress();
+      els.metaDone.textContent = item.completed ? "Đã chấm đủ 3 tiêu chí" : "Chưa chấm xong";
+      els.metaDone.className = "badge " + (item.completed ? "badge-done" : "badge-neutral");
       renderPills();
-      setStatus(item.completed ? "Đã lưu (đủ 3 điểm)" : "Đã lưu nháp", "ok");
+      setStatus(item.completed ? "Đã lưu đủ 3 điểm" : "Đã lưu tạm", "ok");
 
       if (advanceAfter && state.currentIndex + 1 < state.items.length) {
         selectItem(state.currentIndex + 1);
@@ -307,31 +473,104 @@
     }
   }
 
-  async function loadSheet(name) {
-    state.currentSheet = name;
-    els.downloadLink.href = `/api/sheet/${encodeURIComponent(name)}/download`;
-    els.downloadLink.setAttribute("download", name);
+  function openSubmitModal() {
+    const total = state.items.length;
+    const completed = state.items.filter(isItemComplete).length;
+    els.submitResultText.classList.add("hidden");
 
-    const data = await apiJson(`/api/sheet/${encodeURIComponent(name)}`);
-    state.items = data.items || [];
-    updateProgress(data.completed || 0, data.total || 0);
+    if (completed < total) {
+      els.submitSummaryText.textContent =
+        `Anh/chị mới chấm xong ${completed} trên ${total} câu. ` +
+        `Anh/chị vẫn có thể gửi trước các câu đã chấm lên bảng tổng hợp, hoặc quay lại hoàn tất nốt ${total - completed} câu còn lại rồi nộp một lần.`;
+    } else {
+      els.submitSummaryText.textContent =
+        `Anh/chị đã hoàn thành đủ ${completed} trên ${total} câu hỏi. ` +
+        `Bấm xác nhận bên dưới để gửi toàn bộ kết quả lưu vào bảng tổng hợp minh chứng.`;
+    }
+    els.submitModal.classList.remove("hidden");
+  }
 
-    const firstPending = state.items.findIndex((it) => !it.completed);
-    selectItem(firstPending >= 0 ? firstPending : 0);
+  async function confirmSubmitAll() {
+    els.confirmSubmitBtn.disabled = true;
+    els.submitResultText.classList.remove("hidden", "ok", "err");
+    els.submitResultText.textContent = "Đang gửi toàn bộ kết quả đánh giá...";
+
+    const rows = state.items.map((it) => ({
+      sample_id: it.sample_id,
+      human_faithfulness: it.human_faithfulness || "",
+      human_relevance: it.human_relevance || "",
+      human_precision: it.human_precision || "",
+      human_error_tags: (it.human_error_tags || []).join(";"),
+      human_note: it.human_note || ""
+    }));
+
+    try {
+      if (state.webhookUrl) {
+        await pushRowsToGoogleSheet(rows);
+        els.submitResultText.classList.add("ok");
+        els.submitResultText.textContent =
+          "Đã gửi thành công toàn bộ kết quả đánh giá lên bảng tổng hợp. Cảm ơn anh/chị rất nhiều!";
+      } else if (state.mode === "server") {
+        els.submitResultText.classList.add("ok");
+        els.submitResultText.textContent =
+          "Toàn bộ kết quả đã được lưu an toàn trên máy chủ. Cảm ơn anh/chị rất nhiều!";
+      } else {
+        els.submitResultText.classList.add("err");
+        els.submitResultText.textContent =
+          "Trang này chưa gắn đường dẫn bảng tổng hợp trực tuyến. Vui lòng báo lại cho người gửi đường dẫn.";
+      }
+    } catch (err) {
+      els.submitResultText.classList.add("err");
+      els.submitResultText.textContent = `Gửi kết quả chưa thành công: ${err.message}. Vui lòng thử lại.`;
+    } finally {
+      els.confirmSubmitBtn.disabled = false;
+    }
   }
 
   async function init() {
-    renderErrorTagButtons();
+    await detectRuntimeConfig();
 
-    document.querySelectorAll(".score-group").forEach((group) => {
-      const field = group.dataset.field;
-      group.querySelectorAll(".score-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.draft[field] = btn.dataset.val;
-          syncDraftControls();
-          persistCurrentGrade(false);
-        });
-      });
+    els.loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      els.loginError.classList.add("hidden");
+      els.loginBtn.disabled = true;
+      try {
+        await loadSessionByCode(els.codeInput.value);
+      } catch (err) {
+        showLoginError(err.message);
+      } finally {
+        els.loginBtn.disabled = false;
+      }
+    });
+
+    els.logoutBtn.addEventListener("click", () => {
+      state.code = "";
+      state.items = [];
+      els.codeInput.value = "";
+      els.appView.classList.add("hidden");
+      els.loginView.classList.remove("hidden");
+      const url = new URL(window.location.href);
+      url.searchParams.delete("ma");
+      window.history.replaceState({}, "", url.toString());
+    });
+
+    [els.faithSelect, els.relSelect, els.precSelect].forEach((sel) => {
+      sel.addEventListener("change", () => persistCurrentGrade(false));
+    });
+
+    els.errorSelect.addEventListener("change", () => {
+      const code = els.errorSelect.value;
+      els.errorSelect.value = "";
+      if (!code) return;
+      if (code === "NONE") {
+        state.draft.human_error_tags = ["NONE"];
+      } else {
+        const next = state.draft.human_error_tags.filter((x) => x !== "NONE");
+        if (!next.includes(code)) next.push(code);
+        state.draft.human_error_tags = next;
+      }
+      renderSelectedErrors();
+      persistCurrentGrade(false);
     });
 
     document.querySelectorAll(".filter-btn").forEach((btn) => {
@@ -344,30 +583,30 @@
 
     els.prevBtn.addEventListener("click", () => selectItem(state.currentIndex - 1));
     els.nextBtn.addEventListener("click", () => selectItem(state.currentIndex + 1));
+    els.toggleAllCtxBtn.addEventListener("click", () => {
+      const cards = Array.from(els.contextList.querySelectorAll("details.ctx-card"));
+      const shouldOpen = !cards.every((d) => d.open);
+      cards.forEach((d) => {
+        d.open = shouldOpen;
+      });
+      updateToggleAllButton();
+    });
     els.saveBtn.addEventListener("click", () => persistCurrentGrade(false));
     els.saveNextBtn.addEventListener("click", () => persistCurrentGrade(true));
 
-    els.sheetSelect.addEventListener("change", () => {
-      if (els.sheetSelect.value) {
-        loadSheet(els.sheetSelect.value);
-      }
-    });
+    els.guideBtn.addEventListener("click", () => els.guideModal.classList.remove("hidden"));
+    const closeGuide = () => els.guideModal.classList.add("hidden");
+    els.closeGuideBtn.addEventListener("click", closeGuide);
+    els.guideBackdrop.addEventListener("click", closeGuide);
 
-    els.rubricBtn.addEventListener("click", async () => {
-      try {
-        const res = await apiJson("/api/rubric");
-        els.rubricContent.textContent = res.markdown || "";
-      } catch (err) {
-        els.rubricContent.textContent = `Không tải được hướng dẫn: ${err.message}`;
-      }
-      els.rubricModal.classList.remove("hidden");
-    });
-
-    const closeModal = () => els.rubricModal.classList.add("hidden");
-    els.closeRubricBtn.addEventListener("click", closeModal);
-    els.rubricBackdrop.addEventListener("click", closeModal);
+    els.submitAllBtn.addEventListener("click", openSubmitModal);
+    const closeSubmit = () => els.submitModal.classList.add("hidden");
+    els.closeSubmitBtn.addEventListener("click", closeSubmit);
+    els.submitBackdrop.addEventListener("click", closeSubmit);
+    els.confirmSubmitBtn.addEventListener("click", confirmSubmitAll);
 
     document.addEventListener("keydown", (e) => {
+      if (els.appView.classList.contains("hidden")) return;
       if (e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) {
         return;
       }
@@ -376,29 +615,20 @@
       } else if (e.key === "ArrowRight" && state.currentIndex + 1 < state.items.length) {
         selectItem(state.currentIndex + 1);
       } else if (e.key === "Escape") {
-        closeModal();
+        closeGuide();
+        closeSubmit();
       }
     });
 
-    try {
-      const data = await apiJson("/api/annotators");
-      state.sheets = data.sheets || [];
-      els.sheetSelect.innerHTML = "";
-      if (!state.sheets.length) {
-        els.emptyState.classList.remove("hidden");
-        els.sampleContent.classList.add("hidden");
-        return;
+    const params = new URLSearchParams(window.location.search);
+    const prefillCode = params.get("ma") || params.get("code") || "";
+    if (prefillCode) {
+      els.codeInput.value = prefillCode;
+      try {
+        await loadSessionByCode(prefillCode);
+      } catch (err) {
+        showLoginError(err.message);
       }
-      state.sheets.forEach((s) => {
-        const opt = document.createElement("option");
-        opt.value = s.name;
-        opt.textContent = `${s.label} (${s.completed}/${s.total})`;
-        els.sheetSelect.appendChild(opt);
-      });
-      await loadSheet(state.sheets[0].name);
-    } catch (err) {
-      els.emptyState.classList.remove("hidden");
-      els.emptyState.textContent = `Không tải được danh sách phiếu chấm: ${err.message}`;
     }
   }
 

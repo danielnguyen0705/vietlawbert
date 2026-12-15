@@ -387,7 +387,13 @@ BaselineComparator = MultiModelBaselineComparator
 
 
 class ScientificBenchmarkRunner:
-    def __init__(self, benchmark_dir: str = BENCHMARK_DIR, model_path: str = None, device: str = "cpu"):
+    def __init__(
+        self,
+        benchmark_dir: str = BENCHMARK_DIR,
+        model_path: str = None,
+        device: str = "cpu",
+        build_pool: bool = True,
+    ):
         self.benchmark_dir = Path(benchmark_dir)
         self.datasets = load_benchmark(self.benchmark_dir)
         if not self.datasets:
@@ -407,20 +413,23 @@ class ScientificBenchmarkRunner:
         self.vlqa_samples = self.datasets.get("vietlawbench_vlqa", [])
         self.model_path = model_path or config.BASE_MODEL_NAME
         self.device = device
-        self.encoder = UniversalEncoderWrapper(self.model_path, device=self.device, is_e5=("e5" in str(self.model_path).lower()))
-
-        # Kho ứng viên có hard-negative BM25 cùng chủ đề (findings C1) — chống bão hòa điểm 1.0 ở RQ1/RQ2.
-        es_hard = None
-        try:
-            from rag.es_retriever import LegalElasticsearchRetriever
-            es_hard = LegalElasticsearchRetriever(hosts=[config.ES_HOST], index_name=config.ES_INDEX_NAME)
-        except Exception as ex:
-            logger.warning("Không kết nối ES cho hard-negative pool (%s) — nguy cơ bão hòa còn.", ex)
-        # Random-subset (seed cố định) thay vì lấy mẫu đầu file; pool dựng từ chính tập này
-        # nên test (các lát [:100]/[:50]) LUÔN là con của pool-samples → gold luôn có trong pool.
         self._eval_pool_samples = _pick(self.samples, 300)
-        self.candidate_pool_dicts = build_candidate_pool(self._eval_pool_samples, es=es_hard, per_query_hard=15)
-        self.candidate_texts = [c["content"] for c in self.candidate_pool_dicts]
+
+        # Chỉ dựng hard-negative pool 300 truy vấn ES và nạp UniversalEncoderWrapper cho RQ1/RQ2 (tránh tốn ~6 phút thừa ở RQ4/VLQA/GraphMH).
+        if build_pool:
+            self.encoder = UniversalEncoderWrapper(self.model_path, device=self.device, is_e5=("e5" in str(self.model_path).lower()))
+            es_hard = None
+            try:
+                from rag.es_retriever import LegalElasticsearchRetriever
+                es_hard = LegalElasticsearchRetriever(hosts=[config.ES_HOST], index_name=config.ES_INDEX_NAME)
+            except Exception as ex:
+                logger.warning("Không kết nối ES cho hard-negative pool (%s) — nguy cơ bão hòa còn.", ex)
+            self.candidate_pool_dicts = build_candidate_pool(self._eval_pool_samples, es=es_hard, per_query_hard=15)
+            self.candidate_texts = [c["content"] for c in self.candidate_pool_dicts]
+        else:
+            self.encoder = None
+            self.candidate_pool_dicts = []
+            self.candidate_texts = []
 
     def evaluate_rq1_negative_mining(self, out_path: Path):
         """RQ1: Đối chứng thực nghiệm 3 chiến lược khai phá mẫu âm."""
@@ -1059,12 +1068,16 @@ class ScientificBenchmarkRunner:
         """Chọn bộ mẫu RQ4 phân tầng từ tập test độc lập: 60% VLQA (giữ tỷ lệ Stable/Drifted) + 20% Temporal + 20% Reference."""
         from benchmark.splits import select_split
 
+        def _is_valid_query(item: Dict[str, Any]) -> bool:
+            q = str(item.get("query") or "").strip()
+            return len(q) >= 15 and q != "..."
+
         rng = random.Random(seed)
-        vlqa_test = select_split(self.vlqa_samples, split=split, dev_ratio=0.2, seed=seed) if self.vlqa_samples else []
+        vlqa_test = [s for s in (select_split(self.vlqa_samples, split=split, dev_ratio=0.2, seed=seed) if self.vlqa_samples else []) if _is_valid_query(s)]
         mh_temp_raw = self.datasets.get("multihop_temporal", [])
         mh_ref_raw = self.datasets.get("multihop_reference", [])
-        temp_test = select_split(mh_temp_raw, split=split, dev_ratio=0.25, seed=seed) if mh_temp_raw else []
-        ref_test = select_split(mh_ref_raw, split=split, dev_ratio=0.25, seed=seed) if mh_ref_raw else []
+        temp_test = [s for s in (select_split(mh_temp_raw, split=split, dev_ratio=0.25, seed=seed) if mh_temp_raw else []) if _is_valid_query(s)]
+        ref_test = [s for s in (select_split(mh_ref_raw, split=split, dev_ratio=0.25, seed=seed) if mh_ref_raw else []) if _is_valid_query(s)]
 
         # Dự phòng nếu bộ dữ liệu không tách được 3 nhánh (ví dụ bộ test giả lập nhỏ)
         if not vlqa_test and not temp_test and not ref_test:
@@ -1189,56 +1202,108 @@ class ScientificBenchmarkRunner:
         )
         generator = LegalGenerator(retriever=retriever)
 
-        judge = LegalLLMJudge()
-        rag_outputs = []
-        failed_count = 0
+        from concurrent.futures import ThreadPoolExecutor
 
-        for s in test_samples:
-            cands = retriever.retrieve(
-                s["query"],
-                top_k=5,
-                must_be_effective=eff_mbe,
-                use_expansion=True,
-                graph_exp_mode=eff_graph_mode,
-                graph_exp_weight=eff_graph_weight,
-                use_temporal_operator=eff_temp_op,
-            )
+        judge = LegalLLMJudge()
+        # Pha 1: Truy xuất tuần tự trên GPU/Qdrant/ES/Neo4j và ghi đệm từng câu ra JSONL chống mất dữ liệu
+        # Tái sử dụng cache truy xuất hợp lệ (nếu có) theo chuỗi query để chạy lại nhanh khi sửa lỗi API/mẫu
+        out_path.mkdir(parents=True, exist_ok=True)
+        cache_jsonl = out_path / f"rq4_retrieved_cache_{len(test_samples)}.jsonl"
+        existing_cache: Dict[str, List[Any]] = {}
+        for cpath in [cache_jsonl, out_path.parent / "rq4_retrieved_cache_50.jsonl"]:
+            if cpath.exists():
+                for line in cpath.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        q_key = str(rec.get("query") or "").strip()
+                        ctxs = rec.get("retrieved_contexts")
+                        if q_key and isinstance(ctxs, list) and len(ctxs) > 0:
+                            existing_cache[q_key] = ctxs
+                    except Exception:
+                        pass
+
+        retrieved_pairs: List[Tuple[Dict[str, Any], List[Any]]] = []
+        reused_n = 0
+        with cache_jsonl.open("w", encoding="utf-8") as cf:
+            for idx_q, s in enumerate(test_samples, 1):
+                q_key = str(s["query"]).strip()
+                if q_key in existing_cache:
+                    cands = existing_cache[q_key]
+                    reused_n += 1
+                else:
+                    cands = retriever.retrieve(
+                        s["query"],
+                        top_k=5,
+                        must_be_effective=eff_mbe,
+                        use_expansion=True,
+                        graph_exp_mode=eff_graph_mode,
+                        graph_exp_weight=eff_graph_weight,
+                        use_temporal_operator=eff_temp_op,
+                    )
+                retrieved_pairs.append((s, cands))
+                cf.write(json.dumps({
+                    "sample_id": idx_q,
+                    "qid": s.get("qid") or s.get("benchmark_id") or str(idx_q),
+                    "dataset": s.get("dataset") or "",
+                    "drift_status": s.get("drift_status") or "",
+                    "query": s["query"],
+                    "retrieved_contexts": cands,
+                }, ensure_ascii=False) + "\n")
+                cf.flush()
+        if reused_n:
+            logger.info("RQ4: Tái sử dụng %d/%d kết quả truy xuất Full Hybrid từ cache JSONL.", reused_n, len(test_samples))
+
+        # Pha 2: Sinh câu trả lời song song 5 luồng qua API (giảm ~5x thời gian chờ mạng, có retry chống nghẽn)
+        def _gen_one(pair: Tuple[Dict[str, Any], List[Any]]) -> Dict[str, Any]:
+            s, cands = pair
             real_answer = ""
             gen_error = ""
             model_used = ""
             attr_score: Any = ""
-            try:
-                gen_res = generator.ask(s["query"], top_k=5, contexts=cands)
-                if isinstance(gen_res, dict):
-                    real_answer = str(gen_res.get("answer") or "").strip()
-                    model_used = str(gen_res.get("model_used") or "").strip()
-                    attr_score = gen_res.get("attribution_score", "")
-                    if gen_res.get("contexts"):
-                        cands = gen_res["contexts"]
-                else:
-                    real_answer = str(gen_res or "").strip()
-            except Exception as exc:
-                gen_error = str(exc)
-                failed_count += 1
-                logger.warning("RQ4: LegalGenerator lỗi ở câu hỏi '%s...': %s", s["query"][:60], exc)
+            for attempt in range(2):
+                gen_error = ""
+                try:
+                    gen_res = generator.ask(s["query"], top_k=5, contexts=cands)
+                    if isinstance(gen_res, dict):
+                        real_answer = str(gen_res.get("answer") or "").strip()
+                        model_used = str(gen_res.get("model_used") or "").strip()
+                        attr_score = gen_res.get("attribution_score", "")
+                        if gen_res.get("contexts"):
+                            cands = gen_res["contexts"]
+                    else:
+                        real_answer = str(gen_res or "").strip()
+                    if real_answer:
+                        break
+                except Exception as exc:
+                    gen_error = str(exc)
+                    logger.warning("RQ4: LegalGenerator lỗi (lần %d) ở '%s...': %s", attempt + 1, s["query"][:60], exc)
+                if attempt == 0:
+                    time.sleep(3)
 
+            failed_flag = False
             if not real_answer:
-                failed_count += 1
+                failed_flag = True
                 real_answer = f"[GENERATION_UNAVAILABLE] {gen_error or 'Không nhận được phản hồi từ LLM Generator.'}"
+            elif gen_error:
+                failed_flag = True
 
-            rag_outputs.append(
-                {
-                    "qid": s.get("qid") or s.get("benchmark_id") or s.get("id") or "",
-                    "dataset": s.get("dataset") or "",
-                    "drift_status": s.get("drift_status") or s.get("nhan_drift") or "",
-                    "query": s["query"],
-                    "answer": real_answer,
-                    "retrieved_contexts": cands,
-                    "model_used": model_used,
-                    "attribution_score": attr_score,
-                    "generation_failed": bool(gen_error or real_answer.startswith("[GENERATION_UNAVAILABLE]")),
-                }
-            )
+            return {
+                "qid": s.get("qid") or s.get("benchmark_id") or s.get("id") or "",
+                "dataset": s.get("dataset") or "",
+                "drift_status": s.get("drift_status") or s.get("nhan_drift") or "",
+                "query": s["query"],
+                "answer": real_answer,
+                "retrieved_contexts": cands,
+                "model_used": model_used,
+                "attribution_score": attr_score,
+                "generation_failed": failed_flag,
+            }
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            rag_outputs = list(pool.map(_gen_one, retrieved_pairs))
+        failed_count = sum(1 for r in rag_outputs if r.get("generation_failed"))
 
         summary_csv = out_path / "rq4_llm_judge_summary.csv"
         judge_detail_csv = out_path / "rq4_llm_judge_sample_details.csv"
@@ -1305,7 +1370,13 @@ def main():
         ).compare_all(output_dir=Path(args.output_dir))
         return
 
-    runner = ScientificBenchmarkRunner(benchmark_dir=args.benchmark_dir, model_path=args.checkpoint_path, device=args.device)
+    need_pool = args.rq in ("1", "2", "all")
+    runner = ScientificBenchmarkRunner(
+        benchmark_dir=args.benchmark_dir,
+        model_path=args.checkpoint_path,
+        device=args.device,
+        build_pool=need_pool,
+    )
     out_p = Path(args.output_dir)
     mbe = _parse_tri_bool(args.must_be_effective)
     temp_op = _parse_tri_bool(args.temporal_op)

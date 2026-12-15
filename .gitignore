@@ -35,6 +35,7 @@ outputs/flagging/*.jsonl
 outputs/reports/
 outputs/benchmark/data/
 outputs/benchmark/vietlawbench_vlqa.jsonl
+qdrant_storage_full/
 artifacts/*
 !artifacts/*.py
 !artifacts/__init__.py
@@ -85,3 +86,5 @@ MASTER_FAILED.flag*
 scratchpad/
 outputs/benchmark/results_*/
 outputs/benchmark/splits/
+.vercel
+.env*

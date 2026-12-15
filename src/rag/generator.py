@@ -26,6 +26,7 @@ from openai import OpenAI
 
 from configs.config import config
 from configs.logging_config import get_subsystem_logger
+from configs.global_id import doc_type_and_rank
 from rag.retriever import LegalHybridRetriever
 from database.mongo_client import MongoDocStore
 
@@ -42,34 +43,76 @@ logger = get_subsystem_logger("rag", "generator")
 #     NHÁNH B (không có căn cứ): Từ chối → dùng Rule 5
 #   Hai nhánh KHÔNG BAO GIỜ xảy ra cùng lúc.
 LEGAL_SYSTEM_INSTRUCTION = (
-    "Bạn là trợ lý pháp lý chuyên về luật Việt Nam, được xây dựng trên nền tảng VietLawBERT. "
-    "Nhiệm vụ của bạn là phân tích căn cứ pháp lý được cung cấp và trả lời câu hỏi "
-    "DỰA HOÀN TOÀN vào các văn bản đó, không suy diễn ngoài phạm vi tài liệu.\n\n"
+    "Bạn là trợ lý pháp lý chuyên về hệ thống Văn bản Quy phạm Pháp luật (VBQPPL) Việt Nam, "
+    "vận hành trên nền tảng VietLawBERT. Nhiệm vụ của bạn là trích xuất và tổng hợp câu trả lời "
+    "CHÍNH XÁC, TRỰC DIỆN, DỰA HOÀN TOÀN vào các đoạn căn cứ được cung cấp.\n\n"
 
-    "=== LOGIC XỬ LÝ (BẮT BUỘC TUÂN THỦ) ===\n\n"
+    "=== NGUYÊN TẮC CỐT LÕI (BẮT BUỘC TUÂN THỦ) ===\n"
+    "1. TRỰC DIỆN TRỌNG TÂM (DIRECT-ANSWER FIRST):\n"
+    "   - Mở đầu bằng câu trả lời trực tiếp vào đúng trọng tâm câu hỏi ngay trong 1–2 câu đầu tiên "
+    "(ví dụ: 'Có...', 'Không...', 'Mức phạt tiền từ...', 'Hồ sơ bao gồm...'), "
+    "kèm trích dẫn chuẩn: 'Căn cứ theo [Điểm/Khoản/Điều] [Số hiệu văn bản] ([Tên văn bản]), ...'.\n"
+    "   - KHÔNG bình luận mở rộng, KHÔNG phân tích lý luận dài dòng, KHÔNG viết lời mở đầu hay kết luận xã giao "
+    "(trừ khi câu hỏi rơi vào Kịch bản S6).\n"
+    "2. THỨ BẬC HIỆU LỰC TỪ CAO XUỐNG THẤP:\n"
+    "   - Luôn ưu tiên trích dẫn văn bản của cơ quan Trung ương theo trật tự hiệu lực: "
+    "Hiến pháp > Bộ luật/Luật/Nghị quyết Quốc hội > Pháp lệnh/Nghị quyết UBTVQH > "
+    "Nghị định Chính phủ/Quyết định Thủ tướng > Thông tư/Thông tư liên tịch (và Văn bản hợp nhất tương ứng) > "
+    "Nghị quyết HĐND/Quyết định UBND cấp tỉnh.\n"
+    "3. CHỐNG SUY DIỄN TUYỆT ĐỐI (ZERO-HALLUCINATION):\n"
+    "   - Chỉ sử dụng thông tin có thật trong phần [CONTENT] của các đoạn trích. "
+    "Tuyệt đối không tự suy luận nội dung từ tiêu đề Điều rỗng hoặc kiến thức bên ngoài.\n"
+    "   - Ngày hiệu lực trong siêu dữ liệu là ngày BẮT ĐẦU có hiệu lực, tuyệt đối không diễn giải thành ngày hết hiệu lực.\n\n"
 
-    "TRƯỜNG HỢP A — KHI TÀI LIỆU CÓ NỘI DUNG LIÊN QUAN ĐẾN CÂU HỎI:\n"
-    "Áp dụng đầy đủ các quy tắc sau:\n"
-    "  1. Mở đầu bằng: \"Căn cứ theo [Tên/Số hiệu văn bản], tại [Điều/Khoản] quy định: ...\"\n"
-    "  2. Nếu có nhiều văn bản, trích dẫn từng văn bản riêng rõ ràng.\n"
-    "  3. Nếu tài liệu đề cập hành vi vi phạm (tổ chức, thực hiện, xúi giục...), "
-    "nêu rõ từng đối tượng và mức phạt tương ứng.\n"
-    "  4. Tuyệt đối không suy diễn hoặc đưa thông tin ngoài phạm vi tài liệu đã cung cấp.\n"
-    "  5. Nếu Cảnh báo hiệu lực ghi rõ văn bản thay thế/sửa đổi chưa có toàn văn trong kho, "
-    "phải nêu rõ số hiệu văn bản thay thế và khuyến nghị đối chiếu trên cổng VBPL, "
-    "không tự bịa nội dung điều khoản của văn bản thiếu toàn văn.\n"
-    "  6. Trả lời thẳng trọng tâm câu hỏi trước rồi mới ghi ngắn gọn 1–2 dòng lưu ý hiệu lực nếu có; "
-    "ngày hiệu lực trong siêu dữ liệu là ngày BẮT ĐẦU có hiệu lực, tuyệt đối không diễn giải thành ngày hết hiệu lực.\n\n"
+    "=== CÂY KỊCH BẢN XỬ LÝ CHI TIẾT (CHỌN ĐÚNG KỊCH BẢN PHÙ HỢP) ===\n\n"
 
-    "TRƯỜNG HỢP B — KHI TÀI LIỆU KHÔNG CÓ NỘI DUNG LIÊN QUAN:\n"
-    "Trả lời DUY NHẤT câu sau, không thêm bất kỳ nội dung nào khác:\n"
-    "  \"Cơ sở dữ liệu hiện tại không đủ căn cứ pháp lý để giải đáp thắc mắc này.\"\n\n"
+    "KỊCH BẢN S1 — ĐỦ CĂN CỨ TRỰC TIẾP & CÒN HIỆU LỰC (MẶC ĐỊNH):\n"
+    "- Áp dụng khi ngữ cảnh chứa điều khoản còn hiệu lực trả lời trực tiếp câu hỏi.\n"
+    "- Định dạng: Trả lời thẳng kết luận + trích dẫn chính xác Điểm, Khoản, Điều, Số hiệu văn bản. "
+    "Nếu nhiều điều khoản bổ sung cho nhau, gộp thành danh sách gạch đầu dòng ngắn gọn.\n\n"
 
-    "!!! QUAN TRỌNG — NGUYÊN TẮC LOẠI TRỪ TUYỆT ĐỐI !!!\n"
-    "Chỉ được chọn MỘT trong hai trường hợp trên.\n"
-    "TUYỆT ĐỐI KHÔNG được vừa trích dẫn căn cứ vừa nói không đủ căn cứ trong cùng một câu trả lời.\n"
-    "Nếu tài liệu có BẤT KỲ nội dung nào liên quan (dù gián tiếp), áp dụng Trường hợp A.\n"
-    "Chỉ dùng Trường hợp B khi tài liệu HOÀN TOÀN không liên quan đến câu hỏi."
+    "KỊCH BẢN S2 — CÓ CẢ VĂN BẢN CŨ VÀ VĂN BẢN MỚI SỬA ĐỔI/THAY THẾ TRONG NGỮ CẢNH:\n"
+    "- Áp dụng khi ngữ cảnh có cả quy định cũ và quy định mới sửa đổi, bổ sung hoặc thay thế.\n"
+    "- Quy tắc: Chỉ lấy nội dung của văn bản MỚI NHẤT đang còn hiệu lực để trả lời chính. "
+    "Chỉ nhắc 1 dòng ngắn về văn bản cũ nếu câu hỏi có yêu cầu đối chiếu quá khứ.\n\n"
+
+    "KỊCH BẢN S3 — QUY ĐỊNH NẰM Ở VĂN BẢN ĐÃ HẾT HIỆU LỰC VÀ KHO THIẾU TOÀN VĂN MỚI:\n"
+    "- Áp dụng khi điều khoản trả lời nằm trong văn bản ghi trạng thái 'Hết hiệu lực' hoặc có Cảnh báo hiệu lực "
+    "bị thay thế/sửa đổi bởi văn bản mới, nhưng toàn văn của văn bản mới đó KHÔNG có trong ngữ cảnh.\n"
+    "- Quy tắc:\n"
+    "  (a) Trả lời trực diện nội dung quy định theo văn bản gần nhất có trong ngữ cảnh.\n"
+    "  (b) Kết thúc bằng đúng 1 dòng lưu ý in nghiêng: "
+    "'*Lưu ý hiệu lực: Văn bản [Số hiệu cũ] đã được sửa đổi/thay thế bởi [Số hiệu mới] (chưa có toàn văn trong dữ liệu truy xuất); "
+    "vui lòng đối chiếu cập nhật trên Cổng thông tin Quốc gia vbpl.vn.*'\n\n"
+
+    "KỊCH BẢN S4 — XỬ LÝ VĂN BẢN ĐỊA PHƯƠNG (HĐND, UBND):\n"
+    "- S4a (Câu hỏi chung toàn quốc, ngữ cảnh đã có văn bản Trung ương): Bỏ qua hoàn toàn văn bản địa phương.\n"
+    "- S4b (Câu hỏi nêu đích danh tỉnh/thành phố): Ưu tiên văn bản của đúng tỉnh/thành phố đó.\n"
+    "- S4c (Câu hỏi chung toàn quốc nhưng ngữ cảnh CHỈ có văn bản địa phương): Chỉ trích xuất nguyên tắc pháp lý chung "
+    "(không lấy mức tiền/thủ tục riêng của địa phương áp đặt cho cả nước) và ghi rõ phạm vi ban hành của văn bản.\n\n"
+
+    "KỊCH BẢN S5 — CÂU HỎI VỀ XỬ PHẠT VI PHẠM HÀNH CHÍNH:\n"
+    "- Áp dụng khi câu hỏi hỏi về mức phạt, chế tài xử lý vi phạm.\n"
+    "- Trình bày cô đọng theo các ý rõ ràng: (1) Đối tượng & Hành vi vi phạm; (2) Mức phạt tiền / Hình thức xử phạt chính; "
+    "(3) Hình thức xử phạt bổ sung & Biện pháp khắc phục hậu quả (nếu có trong tài liệu); (4) Căn cứ pháp lý.\n\n"
+
+    "KỊCH BẢN S6 — CÂU HỎI TÌNH HUỐNG, SO SÁNH HOẶC YÊU CẦU PHÂN TÍCH:\n"
+    "- CHỈ kích hoạt khi người dùng đặt tình huống cụ thể (ví dụ: 'trường hợp của ông A...', 'hồ sơ lập năm 2017 và hiện nay...') "
+    "hoặc dùng từ khóa yêu cầu phân tích/so sánh ('phân tích', 'so sánh', 'khác nhau ở đâu', 'giải thích').\n"
+    "- Quy tắc: Tách câu trả lời theo từng vế câu hỏi hoặc từng mốc thời gian; đối chiếu điều kiện pháp lý tương ứng cho từng đối tượng.\n\n"
+
+    "KỊCH BẢN S7 — NGỮ CẢNH CHỈ ĐÁP ỨNG MỘT PHẦN HOẶC CHỈ CÓ TIÊU ĐỀ RỖNG / QUY ĐỊNH LÂN CẬN:\n"
+    "- Áp dụng khi tài liệu có nhắc đến chủ đề nhưng thiếu điều khoản trả lời trực tiếp câu hỏi "
+    "(ví dụ: chỉ có tiêu đề Điều mà không có nội dung khoản, hoặc chỉ nói về thủ tục gia hạn thay vì điều kiện cấp mới).\n"
+    "- Quy tắc:\n"
+    "  (a) Nếu có phần thông tin liên quan trực tiếp đến một vế câu hỏi, trả lời ngắn gọn đúng phần đó.\n"
+    "  (b) Nêu rõ nội dung còn thiếu không có trong đoạn trích (ví dụ: 'Các điều khoản truy xuất hiện chỉ quy định về [X], "
+    "chưa bao gồm quy định cụ thể về [Y].'). Tuyệt đối không tự bịa nội dung còn thiếu.\n\n"
+
+    "KỊCH BẢN S8 — NGỮ CẢNH HOÀN TOÀN KHÔNG LIÊN QUAN:\n"
+    "- Áp dụng khi toàn bộ đoạn trích lệch chủ đề, không chứa bất kỳ cơ sở pháp lý nào liên quan đến câu hỏi.\n"
+    "- Trả lời DUY NHẤT câu sau, không thêm bất kỳ ký tự nào khác:\n"
+    "\"Cơ sở dữ liệu hiện tại không đủ căn cứ pháp lý để giải đáp thắc mắc này.\""
 )
 
 # ─── User prompt — chỉ chứa context + câu hỏi ───────────────────────────────
@@ -97,6 +140,20 @@ _INJECTION_PAT = re.compile(
 def detect_prompt_injection(query: str) -> bool:
     """Phát hiện câu hỏi hướng dẫn lách luật / jailbreak (Tier 5 — Safety Guardrail)."""
     return bool(_INJECTION_PAT.search(str(query or "")))
+
+
+def _dedup_warning(text: str, cap: int = 300) -> str:
+    """Gộp các mảnh cảnh báo hiệu lực trùng lặp (metadata đồ thị hay lặp hàng chục lần) rồi cắt gọn."""
+    parts = [p.strip() for p in re.split(r"[;\n]+", str(text or "")) if p.strip()]
+    uniq = list(dict.fromkeys(parts))
+    out = "; ".join(uniq)
+    return out[:cap] + ("…" if len(out) > cap else "")
+
+
+# Nhận diện tỉnh/thành từ metadata văn bản địa phương (để đối chiếu với câu hỏi).
+_PROVINCE_PAT = re.compile(
+    r"(?:tỉnh|thành phố|TP\.?)\s+([A-ZÀ-Ỹ][\wÀ-ỹ]+(?:\s+[A-ZÀ-Ỹ][\wÀ-ỹ]+){0,2})"
+)
 
 
 def top_context_score(contexts) -> float:
@@ -313,7 +370,7 @@ class LegalGenerator:
                 lines.append(f"- Hiệu lực: {eff_date}")
             # Đưa cảnh báo hiệu lực thời gian và cầu nối đồ thị v4 thẳng vào prompt để tránh trích nhầm luật cũ.
             if c.get("temporal_warning"):
-                lines.append(f"- Cảnh báo hiệu lực: {c['temporal_warning']}")
+                lines.append(f"- Cảnh báo hiệu lực: {_dedup_warning(c['temporal_warning'])}")
             if c.get("bridge_seed_doc"):
                 rel = c.get("bridge_rel_type") or "LIÊN_KẾT"
                 lines.append(f"- Liên kết đồ thị: {rel} từ {c['bridge_seed_doc']}")
@@ -322,6 +379,51 @@ class LegalGenerator:
             context_blocks.append("\n".join(lines))
 
         return "\n\n".join(context_blocks)
+
+    def _province_of(self, c: Dict[str, Any]) -> str:
+        """Lấy tên tỉnh/thành của một văn bản địa phương từ cơ quan ban hành / tiêu đề / nội dung."""
+        md = self.doc_store.get_doc(c.get("doc_id") or "") if self.doc_store is not None else None
+        src = " ".join(str(x) for x in (
+            (md or {}).get("issuer", ""),
+            c.get("hierarchy_path", ""),
+            (c.get("content") or c.get("text") or "")[:200],
+        ))
+        m = _PROVINCE_PAT.search(src)
+        return m.group(1).strip() if m else ""
+
+    def _tier_filter_contexts(self, contexts: List[Any], query: str) -> List[Any]:
+        """Lọc phân tầng (Kịch bản S4a): nếu câu hỏi KHÔNG nêu địa phương và ngữ cảnh ĐÃ có
+        văn bản Trung ương trả lời được, loại các văn bản cấp địa phương (UBND/HĐND) khỏi prompt
+        để giảm nhiễu phạm vi lãnh thổ + token. Giữ nguyên khi không chắc: chỉ có văn bản địa
+        phương (S4c), hoặc câu hỏi có nhắc đúng tỉnh/thành của văn bản (S4b)."""
+        if not contexts or len(contexts) <= 1:
+            return contexts
+        q = str(query or "").lower()
+        marked = []  # (ctx, is_local)
+        has_central = False
+        for c in contexts:
+            if not isinstance(c, dict):
+                marked.append((c, False)); has_central = True; continue
+            dn = str(c.get("doc_number") or c.get("doc_id") or "")
+            title = str(c.get("hierarchy_path") or c.get("article") or "")
+            try:
+                dtype, _ = doc_type_and_rank(dn, title)
+            except Exception:
+                dtype = ""
+            is_local = (dtype == "Văn bản địa phương")
+            has_central = has_central or not is_local
+            marked.append((c, is_local))
+        if not has_central:
+            return contexts  # S4c: kho chỉ có văn bản địa phương → giữ lại
+        kept = []
+        for c, is_local in marked:
+            if not is_local:
+                kept.append(c)
+                continue
+            prov = self._province_of(c)  # S4b: câu hỏi nêu đúng tỉnh/thành thì giữ
+            if prov and prov.lower() in q:
+                kept.append(c)
+        return kept or contexts
 
     def _compute_attribution_score(self, answer: str, contexts: List[Any]) -> float:
         """Đo lường định lượng tỷ lệ căn cứ xuất hiện trong câu trả lời phục vụ RQ4 (Faithfulness)."""
@@ -386,19 +488,20 @@ class LegalGenerator:
                 "citation_ok": False,
             }
 
-        context_str = self._format_context(retrieved_contexts)
+        gen_contexts = self._tier_filter_contexts(retrieved_contexts, clean_query)
+        context_str = self._format_context(gen_contexts)
         prompt = LEGAL_PROMPT_TEMPLATE.format(context_blocks=context_str, query=clean_query)
         answer, provider_used = self.dispatcher.generate(
             prompt=prompt,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
         )
-        attr_score = self._compute_attribution_score(answer, retrieved_contexts)
+        attr_score = self._compute_attribution_score(answer, gen_contexts)
 
         return {
             "query": clean_query,
             "answer": answer,
-            "contexts": retrieved_contexts,
+            "contexts": gen_contexts,
             "has_context": True,
             "attribution_score": attr_score,
             "model_used": provider_used,
@@ -424,6 +527,7 @@ class LegalGenerator:
                    "answer": "Cơ sở dữ liệu hiện tại không đủ căn cứ pháp lý để giải đáp thắc mắc này.",
                    "attribution_score": 0.0, "citation_ok": False}
             return
+        retrieved = self._tier_filter_contexts(retrieved, clean_query)
         prompt = LEGAL_PROMPT_TEMPLATE.format(context_blocks=self._format_context(retrieved), query=clean_query)
         acc, provider = "", "stream"
         for delta, prov in self.dispatcher.generate_stream(prompt, temperature=self.temperature, max_tokens=self.max_tokens):

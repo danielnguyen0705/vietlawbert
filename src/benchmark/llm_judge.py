@@ -268,8 +268,11 @@ class LegalLLMJudge:
         rag_outputs: List[Dict[str, Any]],
         output_csv: Path | str = BENCHMARK_RESULTS_DIR / "rq4_llm_judge_sample_details.csv",
         output_json: Optional[Path | str] = None,
+        max_workers: int = 5,
     ) -> Dict[str, Any]:
-        """Chấm lần lượt toàn bộ tập kết quả RAG, ghi song song CSV phẳng và JSON có cấu trúc đầy đủ."""
+        """Chấm lần lượt toàn bộ tập kết quả RAG (hỗ trợ gọi API song song), ghi song song CSV phẳng và JSON đầy đủ."""
+        from concurrent.futures import ThreadPoolExecutor
+
         out_file = Path(output_csv)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         json_file = Path(output_json) if output_json is not None else out_file.with_suffix(".json")
@@ -282,9 +285,22 @@ class LegalLLMJudge:
         prec_list: List[float] = []
         failed_judge = 0
 
-        logger.info("Bắt đầu quy trình LLM-as-a-Judge cho %d mẫu sinh câu trả lời...", len(rag_outputs))
+        logger.info("Bắt đầu quy trình LLM-as-a-Judge cho %d mẫu sinh câu trả lời (workers=%d)...", len(rag_outputs), max_workers)
 
-        for idx, item in enumerate(rag_outputs, 1):
+        def _eval_one(item: Dict[str, Any]) -> Dict[str, Any]:
+            q_i = str(item.get("query") or "")
+            ans_i = str(item.get("answer") or "")
+            ctxs_i = list(item.get("retrieved_contexts") or [])
+            return self.evaluate_sample(q_i, ctxs_i, ans_i)
+
+        workers = max(1, min(int(max_workers), max(1, len(rag_outputs))))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                judgements = list(pool.map(_eval_one, rag_outputs))
+        else:
+            judgements = [_eval_one(it) for it in rag_outputs]
+
+        for idx, (item, judgement) in enumerate(zip(rag_outputs, judgements), 1):
             q = str(item.get("query") or "")
             ans = str(item.get("answer") or "")
             qid = str(item.get("qid") or item.get("id") or idx)
@@ -296,8 +312,6 @@ class LegalLLMJudge:
             raw_ctxs = list(item.get("retrieved_contexts") or [])
             formatted_ctxs = "\n---\n".join(_format_context_item(c, i) for i, c in enumerate(raw_ctxs, 1))
             structured_ctxs = [_serialize_context_item(c, i) for i, c in enumerate(raw_ctxs, 1)]
-
-            judgement = self.evaluate_sample(q, raw_ctxs, ans)
             failed = bool(judgement.get("judge_failed"))
 
             if not failed:

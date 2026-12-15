@@ -399,24 +399,40 @@ def cmd_score(args: argparse.Namespace) -> None:
     llm_rows = _read_csv(Path(args.llm_csv))
     llm_by_id = {str(r["Sample_ID"]): r for r in llm_rows}
 
-    sheet_paths = sorted(Path(args.sheets_dir).glob("annotator_*.csv"))
-    if not sheet_paths:
-        raise FileNotFoundError(f"Không tìm thấy tệp annotator_*.csv trong {args.sheets_dir}")
-
     # ratings[metric_key][sample_id][annotator_name] = float
     ratings: Dict[str, Dict[str, Dict[str, float]]] = {m[0]: defaultdict(dict) for m in METRICS}
-    ann_names = [p.stem for p in sheet_paths]
+    ann_set: set[str] = set()
 
-    for sp in sheet_paths:
-        ann = sp.stem
-        for r in _read_csv(sp):
+    gs_csv = str(getattr(args, "google_sheet_csv", "") or "").strip()
+    if gs_csv:
+        for r in _read_csv(Path(gs_csv)):
+            ann = str(r.get("MaNguoiCham") or r.get("Annotator") or "").strip().upper()
             sid = str(r.get("Sample_ID", "")).strip()
-            if not sid:
+            if not ann or not sid:
                 continue
+            ann_set.add(ann)
             for m_key, human_col, _ in METRICS:
                 val = _parse_float(r.get(human_col))
                 if val is not None:
                     ratings[m_key][sid][ann] = val
+        ann_names = sorted(ann_set)
+        if not ann_names:
+            raise ValueError(f"Không tìm thấy dữ liệu hợp lệ (cột MaNguoiCham + Sample_ID) trong {gs_csv}")
+    else:
+        sheet_paths = sorted(Path(args.sheets_dir).glob("annotator_*.csv"))
+        if not sheet_paths:
+            raise FileNotFoundError(f"Không tìm thấy tệp annotator_*.csv trong {args.sheets_dir}")
+        ann_names = [p.stem for p in sheet_paths]
+        for sp in sheet_paths:
+            ann = sp.stem
+            for r in _read_csv(sp):
+                sid = str(r.get("Sample_ID", "")).strip()
+                if not sid:
+                    continue
+                for m_key, human_col, _ in METRICS:
+                    val = _parse_float(r.get(human_col))
+                    if val is not None:
+                        ratings[m_key][sid][ann] = val
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -528,6 +544,7 @@ def main() -> None:
 
     p_score = sub.add_parser("score", help="Tính Krippendorff alpha, Weighted Kappa và Spearman rho.")
     p_score.add_argument("--sheets-dir", default=str(DEFAULT_SHEETS_DIR))
+    p_score.add_argument("--google-sheet-csv", default="", help="Tệp CSV tải trực tiếp từ tab KetQuaChamTay trên Google Sheet")
     p_score.add_argument("--llm-csv", default=str(DEFAULT_LLM_CSV))
     p_score.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
 

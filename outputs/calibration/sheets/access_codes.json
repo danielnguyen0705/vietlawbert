@@ -1,0 +1,22 @@
+{
+  "LUAT-01-69B5": {
+    "sheet": "annotator_01.csv",
+    "reviewer_label": "Người đánh giá số 1"
+  },
+  "LUAT-02-17C4": {
+    "sheet": "annotator_02.csv",
+    "reviewer_label": "Người đánh giá số 2"
+  },
+  "LUAT-03-D94B": {
+    "sheet": "annotator_03.csv",
+    "reviewer_label": "Người đánh giá số 3"
+  },
+  "LUAT-04-1E8B": {
+    "sheet": "annotator_04.csv",
+    "reviewer_label": "Người đánh giá số 4"
+  },
+  "LUAT-05-067A": {
+    "sheet": "annotator_05.csv",
+    "reviewer_label": "Người đánh giá số 5"
+  }
+}

@@ -1,0 +1,7 @@
+DANH SÁCH 5 MÃ TRUY CẬP RIÊNG (CHỈ LƯU NỘI BỘ, KHÔNG ĐƯA TỆP NÀY LÊN WEB)
+========================================================================
+- Người đánh giá số 1 (annotator_01.csv): Mã = LUAT-01-69B5  |  Đường dẫn: ?ma=LUAT-01-69B5
+- Người đánh giá số 2 (annotator_02.csv): Mã = LUAT-02-17C4  |  Đường dẫn: ?ma=LUAT-02-17C4
+- Người đánh giá số 3 (annotator_03.csv): Mã = LUAT-03-D94B  |  Đường dẫn: ?ma=LUAT-03-D94B
+- Người đánh giá số 4 (annotator_04.csv): Mã = LUAT-04-1E8B  |  Đường dẫn: ?ma=LUAT-04-1E8B
+- Người đánh giá số 5 (annotator_05.csv): Mã = LUAT-05-067A  |  Đường dẫn: ?ma=LUAT-05-067A

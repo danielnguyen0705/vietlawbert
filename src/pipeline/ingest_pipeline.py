@@ -117,10 +117,13 @@ class IngestPipelineWorker:
         batch_size: Optional[int] = None,
         device: Optional[str] = None,
         no_qdrant: bool = False,
+        only_qdrant: bool = False,
         fresh: bool = False,
     ):
         # no_qdrant: nạp ES + Mongo + (graph đọc shard riêng), BỎ embed + Qdrant → chạy được không cần GPU (Pha A local).
         self.no_qdrant = no_qdrant
+        # only_qdrant: chỉ embed + nạp Qdrant (dùng khi ES/Mongo/Neo4j đã đủ 100%).
+        self.only_qdrant = only_qdrant
         # fresh: collection vừa WIPE → trùng-trong-run đã do corpus_gate chặn, KHỎI cần doc_exists (bỏ ~N round-trip mạng/văn bản).
         self.fresh = fresh
         self.qdrant_host = qdrant_host or config.QDRANT_HOST
@@ -141,14 +144,17 @@ class IngestPipelineWorker:
             except Exception as init_err:
                 logger.warning("Sử dụng collection Qdrant hiện có: %s", init_err)
 
-        self.es = LegalElasticsearchRetriever(hosts=[self.es_host], index_name=config.ES_INDEX_NAME)
+        self.es = None if self.only_qdrant else LegalElasticsearchRetriever(hosts=[self.es_host], index_name=config.ES_INDEX_NAME)
 
         # Document Store (toàn văn + metadata). Chịu lỗi: Mongo chết thì bỏ qua, không chặn nạp vector.
-        try:
-            self.mongo: Optional[MongoDocStore] = MongoDocStore()
-        except Exception as mongo_err:
-            logger.warning("Không kết nối được MongoDB (%s) — bỏ qua Document Store.", str(mongo_err)[:120])
+        if self.only_qdrant:
             self.mongo = None
+        else:
+            try:
+                self.mongo: Optional[MongoDocStore] = MongoDocStore()
+            except Exception as mongo_err:
+                logger.warning("Không kết nối được MongoDB (%s) — bỏ qua Document Store.", str(mongo_err)[:120])
+                self.mongo = None
 
         self.device = resolve_safe_device(device)
         if self.no_qdrant:
@@ -362,9 +368,9 @@ class IngestPipelineWorker:
 
                     docs_count += 1
 
-                    # Gom lô lớn (>=1024 chunk) để SentenceTransformer sắp xếp theo độ dài token (giảm padding)
-                    # và giảm ~20x số lượt gọi HTTP sang Elasticsearch/Qdrant.
-                    flush_threshold = max(self.batch_size * 8, 1024)
+                    # Gom lô lớn (>=8192 chunk) để SentenceTransformer sắp xếp theo độ dài token (giảm tối đa padding)
+                    # và giảm mạnh số lượt gọi HTTP sang Elasticsearch/Qdrant.
+                    flush_threshold = max(self.batch_size * 32, 8192)
                     if len(chunk_buffer) >= flush_threshold:
                         self._flush_chunks_to_storage(chunk_buffer)
                         total_chunks_in_shard += len(chunk_buffer)
@@ -422,16 +428,18 @@ class IngestPipelineWorker:
                 qdrant_payloads.append(chunk_copy)
 
         # Nạp Elasticsearch trước Qdrant để nếu ES lỗi, doc_exists trên Qdrant không bị lệch khi chạy lại.
-        try:
-            self.es.bulk_index_chunks(chunks)
-        except Exception as es_err:
-            logger.error("Ngoại lệ khi nạp Elasticsearch: %s", es_err)
-            raise es_err
+        if self.es is not None:
+            try:
+                self.es.bulk_index_chunks(chunks)
+            except Exception as es_err:
+                logger.error("Ngoại lệ khi nạp Elasticsearch: %s", es_err)
+                raise es_err
 
         if not self.no_qdrant:
             upserted = self.qdrant.upsert_batch(
                 records=qdrant_payloads,
                 collection_name=config.QDRANT_COLLECTION_NAME,
+                batch_size=getattr(self, "upsert_batch_size", 128),
             )
             if upserted == 0 and len(qdrant_payloads) > 0:
                 raise RuntimeError("Qdrant nạp thất bại toàn bộ batch. Dừng tiến trình để tránh lệch pha dữ liệu!")
@@ -448,6 +456,11 @@ def main():
     parser.add_argument("--device", default=config.EMBED_DEVICE, help="Thiết bị tính toán (cpu/cuda)")
     parser.add_argument("--fresh", action="store_true", help="WIPE Qdrant/ES rồi nạp lại từ đầu (dựng sạch canonical)")
     parser.add_argument("--no-qdrant", action="store_true", help="BỎ embed + Qdrant, chỉ nạp ES + Mongo (Pha A local, không cần GPU)")
+    parser.add_argument("--only-qdrant", action="store_true", help="Chỉ embed + nạp Qdrant, bỏ qua ES/Mongo (khi ES/Mongo đã có đủ)")
+    parser.add_argument("--skip-existing-check", action="store_true", help="Bỏ kiểm tra doc_exists (dùng cho nạp song song vào kho vừa xóa trắng)")
+    parser.add_argument("--shard-mod", type=int, default=1, help="Chia shard cho N tiến trình song song (mặc định 1)")
+    parser.add_argument("--shard-rem", type=int, default=0, help="Chỉ số tiến trình [0..shard-mod-1]")
+    parser.add_argument("--upsert-batch-size", type=int, default=128, help="Số điểm mỗi gói upsert Qdrant")
     args = parser.parse_args()
 
     worker = IngestPipelineWorker(
@@ -456,14 +469,16 @@ def main():
         batch_size=args.batch_size,
         device=args.device,
         no_qdrant=args.no_qdrant,
-        fresh=args.fresh,
+        only_qdrant=args.only_qdrant,
+        fresh=(args.fresh or args.skip_existing_check),
     )
+    worker.upsert_batch_size = max(32, int(args.upsert_batch_size))
 
     if args.fresh:
         logger.warning(
-            "--fresh: WIPE %sES [%s] và xóa checkpoint cũ trước khi nạp lại từ đầu...",
-            "" if args.no_qdrant else f"Qdrant [{config.QDRANT_COLLECTION_NAME}] + ",
-            config.ES_INDEX_NAME,
+            "--fresh: WIPE %s%s và xóa checkpoint cũ trước khi nạp lại từ đầu...",
+            "" if args.no_qdrant else f"Qdrant [{config.QDRANT_COLLECTION_NAME}] ",
+            "" if args.only_qdrant else f"+ ES [{config.ES_INDEX_NAME}]",
         )
         if not args.no_qdrant and worker.qdrant is not None:
             try:
@@ -471,12 +486,13 @@ def main():
             except Exception as e:
                 logger.info("Qdrant delete: %s", e)
             worker.qdrant.init_collection(collection_name=config.QDRANT_COLLECTION_NAME, vector_dim=args.dim)
-        try:
-            worker.es.client.indices.delete(index=config.ES_INDEX_NAME, ignore_unavailable=True)
-        except Exception as e:
-            logger.info("ES delete: %s", e)
-        worker.es._ensure_index_and_analyzer()
-        if worker.mongo is not None:
+        if not args.only_qdrant and worker.es is not None:
+            try:
+                worker.es.client.indices.delete(index=config.ES_INDEX_NAME, ignore_unavailable=True)
+            except Exception as e:
+                logger.info("ES delete: %s", e)
+            worker.es._ensure_index_and_analyzer()
+        if not args.only_qdrant and worker.mongo is not None:
             try:
                 worker.mongo.wipe()
             except Exception as e:
@@ -506,15 +522,21 @@ def main():
         # không phải bản xuất hiện trước — đồng bộ với gate offline. Quét trên TOÀN BỘ files kể cả đã nạp.
         n_winners = worker.corpus_gate.prime_best_copies(_iter_shard_records(files))
         logger.info("Tiền-quét gate: đã chọn bản tốt nhất cho %d văn bản định danh duy nhất.", n_winners)
-        for f in files:
+        mod_n = max(1, int(args.shard_mod))
+        rem_n = int(args.shard_rem) % mod_n
+        my_files = [f for idx_f, f in enumerate(files) if idx_f % mod_n == rem_n]
+        if mod_n > 1:
+            logger.info("Chế độ song song %d/%d: phụ trách %d/%d shards.", rem_n + 1, mod_n, len(my_files), len(files))
+        for f in my_files:
             if f.name in completed_shards:
                 logger.info("[CHECKPOINT SKIP] Bỏ qua Shard đã nạp thành công: %s", f.name)
                 continue
             res = worker.process_raw_shard(f)
             if res is None:   # shard lỗi (OOM...) -> KHÔNG checkpoint, lần sau nạp lại
                 continue
-            completed_shards.add(f.name)
-            save_checkpoint(completed_shards)
+            if mod_n == 1:
+                completed_shards.add(f.name)
+                save_checkpoint(completed_shards)
     else:
         worker.corpus_gate.prime_best_copies(_iter_shard_records([p]))
         worker.process_raw_shard(p)

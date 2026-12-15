@@ -1,18 +1,20 @@
-"""Dịch vụ đọc/ghi nguyên tử các phiếu chấm mù CSV cho giao diện thẩm định RQ4.
+"""Dịch vụ quản lý phiếu đánh giá và 5 mã truy cập riêng cho người chấm chuyên ngành Luật.
 
-Bảo đảm tuyệt đối 2 nguyên tắc:
-1. Chấm mù đơn (Single-Blind): chỉ đọc và trả về danh sách trường được phép (`BLIND_COLUMNS`),
-   không bao giờ nạp hay trả về bất kỳ cột điểm số, lý do hay mã lỗi nào của LLM-Judge.
-2. Toàn vẹn tệp (Atomic Write + Path Guard): chỉ chấp nhận tên tệp dạng `annotator_XX.csv`
-   trong thư mục `sheets_dir` và ghi nguyên tử qua tệp tạm để không làm hỏng CSV khi nhiều
-   người cùng chấm trên mạng nội bộ.
+Bảo đảm hai nguyên tắc cốt lõi:
+1. Chỉ nạp và trả đúng các trường được phép cho người chấm (ẩn hoàn toàn điểm số,
+   lý do chấm của hệ thống tự động và mọi nhãn phân tầng nội bộ).
+2. Phân quyền theo mã truy cập bí mật: mỗi người chấm có 1 mã riêng trong
+   `access_codes.json`, chỉ mở và lưu đúng bộ 30 câu của riêng mình bằng ghi nguyên tử.
 """
 
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import os
 import re
+import secrets
 import tempfile
 import threading
 from pathlib import Path
@@ -39,19 +41,19 @@ BLIND_COLUMNS = [
 
 
 def _normalize_score(value: Any) -> str:
-    """Chuẩn hóa điểm đầu vào về '', '0.0', '0.5' hoặc '1.0'."""
+    """Chuẩn hóa điểm về '', '0.0', '0.5' hoặc '1.0'."""
     if value is None:
         return ""
     raw = str(value).strip().replace(",", ".")
     if raw == "":
         return ""
     if raw not in ALLOWED_SCORES:
-        raise ValueError(f"Điểm không hợp lệ '{raw}'. Chỉ chấp nhận 0.0, 0.5 hoặc 1.0.")
+        raise ValueError("Mức điểm không hợp lệ. Vui lòng chọn 0 điểm, 0,5 điểm hoặc 1 điểm.")
     return f"{float(raw):.1f}"
 
 
 def _normalize_tags(raw: Any) -> str:
-    """Chuẩn hóa danh sách mã lỗi người chấm thành chuỗi phân tách bằng dấu chấm phẩy."""
+    """Chuẩn hóa danh sách phân loại sai sót thành mã lưu trữ chuẩn (`NONE` hoặc `E1`..`E10`)."""
     if raw is None:
         return ""
     if isinstance(raw, list):
@@ -67,8 +69,13 @@ def _normalize_tags(raw: Any) -> str:
     return ";".join(dict.fromkeys(cleaned))
 
 
+def hash_access_code(code: str) -> str:
+    """Băm SHA-256 mã truy cập để đặt tên tệp dữ liệu tĩnh an toàn."""
+    return hashlib.sha256(code.strip().upper().encode("utf-8")).hexdigest()[:24]
+
+
 def parse_context_blocks(raw_contexts: str) -> List[Dict[str, str]]:
-    """Tách chuỗi `Retrieved_Contexts` thành các thẻ điều luật có cấu trúc để hiển thị rõ."""
+    """Tách chuỗi ngữ cảnh thành từng đoạn văn bản pháp luật sạch sẽ, không còn thuật ngữ kỹ thuật."""
     text = str(raw_contexts or "").strip()
     if not text:
         return []
@@ -96,21 +103,26 @@ def parse_context_blocks(raw_contexts: str) -> List[Dict[str, str]]:
             for seg in segments[1:]:
                 if seg.startswith("Vị trí:"):
                     hierarchy = seg.split(":", 1)[1].strip()
-                elif "[Cảnh báo hiệu lực Neo4j]:" in seg:
+                elif "Cảnh báo hiệu lực" in seg and "]:" in seg:
                     warning = seg.split("]:", 1)[1].strip()
-                elif "[Cầu nối đồ thị]:" in seg:
+                elif "Cầu nối đồ thị" in seg and "]:" in seg:
                     bridge = seg.split("]:", 1)[1].strip()
         else:
             body = chunk
+
+        # Gỡ các thẻ kỹ thuật [META]/[HIERARCHY]/[CONTENT] nếu có ở phần thân để người đọc dễ theo dõi
+        body_clean = re.sub(r"^\s*\[META\]\s*", "Thông tin văn bản: ", body, flags=re.MULTILINE)
+        body_clean = re.sub(r"^\s*\[HIERARCHY\]\s*", "Vị trí điều khoản: ", body_clean, flags=re.MULTILINE)
+        body_clean = re.sub(r"^\s*\[CONTENT\]\s*", "", body_clean, flags=re.MULTILINE).strip()
 
         blocks.append(
             {
                 "index": str(idx),
                 "doc_number": doc_num,
                 "hierarchy_path": hierarchy,
-                "bridge": bridge,
-                "temporal_warning": warning,
-                "content": body,
+                "related_note": bridge,
+                "effect_note": warning,
+                "content": body_clean,
             }
         )
     return blocks
@@ -124,11 +136,66 @@ def _is_row_completed(row: Dict[str, str]) -> bool:
 
 
 class BlindSheetService:
-    """Quản lý truy xuất và lưu trữ phiếu chấm mù CSV với khóa đồng bộ theo luồng."""
+    """Quản lý truy xuất theo mã bí mật và lưu nguyên tử các phiếu chấm điểm."""
 
     def __init__(self, sheets_dir: Path):
         self.sheets_dir = Path(sheets_dir).resolve()
+        self.codes_file = self.sheets_dir / "access_codes.json"
         self._lock = threading.Lock()
+        self.ensure_access_codes()
+
+    def ensure_access_codes(self) -> Dict[str, Dict[str, str]]:
+        """Bảo đảm mỗi tệp `annotator_XX.csv` có đúng 1 mã truy cập riêng cố định trong `access_codes.json`."""
+        with self._lock:
+            existing: Dict[str, Dict[str, str]] = {}
+            if self.codes_file.exists():
+                try:
+                    raw = json.loads(self.codes_file.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        existing = raw
+                except Exception:
+                    existing = {}
+
+            sheet_to_code = {meta.get("sheet"): code for code, meta in existing.items() if isinstance(meta, dict)}
+            changed = False
+
+            if self.sheets_dir.exists():
+                for p in sorted(self.sheets_dir.glob("annotator_*.csv")):
+                    if not ALLOWED_SHEET_RE.match(p.name):
+                        continue
+                    if p.name not in sheet_to_code:
+                        num = p.stem.replace("annotator_", "")
+                        token = secrets.token_hex(2).upper()
+                        code = f"LUAT-{num}-{token}"
+                        while code in existing:
+                            code = f"LUAT-{num}-{secrets.token_hex(2).upper()}"
+                        existing[code] = {
+                            "sheet": p.name,
+                            "reviewer_label": f"Người đánh giá số {int(num)}",
+                        }
+                        changed = True
+
+            if changed or (existing and not self.codes_file.exists()):
+                self.sheets_dir.mkdir(parents=True, exist_ok=True)
+                self.codes_file.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+            return existing
+
+    def _resolve_code(self, code: str) -> Dict[str, str]:
+        cleaned = str(code or "").strip().upper()
+        if not cleaned:
+            raise PermissionError("Vui lòng nhập mã truy cập được cấp.")
+        codes = self.ensure_access_codes()
+        if cleaned not in codes:
+            raise PermissionError("Mã truy cập không đúng. Vui lòng kiểm tra lại mã bạn được gửi.")
+        meta = codes[cleaned]
+        sheet_name = str(meta.get("sheet") or "")
+        path = self._safe_sheet_path(sheet_name)
+        return {
+            "code": cleaned,
+            "sheet": path.name,
+            "path": str(path),
+            "reviewer_label": str(meta.get("reviewer_label") or "Người đánh giá"),
+        }
 
     def _safe_sheet_path(self, filename: str) -> Path:
         name = Path(filename).name
@@ -136,17 +203,14 @@ class BlindSheetService:
             raise ValueError(f"Tên phiếu không hợp lệ: {filename}")
         target = (self.sheets_dir / name).resolve()
         if target.parent != self.sheets_dir or not target.exists():
-            raise FileNotFoundError(f"Không tìm thấy phiếu chấm: {name}")
+            raise FileNotFoundError(f"Không tìm thấy phiếu đánh giá: {name}")
         return target
 
     @staticmethod
     def _read_rows(path: Path) -> List[Dict[str, str]]:
         with path.open("r", encoding="utf-8-sig", newline="") as f:
             raw_rows = list(csv.DictReader(f))
-        sanitized: List[Dict[str, str]] = []
-        for r in raw_rows:
-            sanitized.append({col: str(r.get(col, "") or "") for col in BLIND_COLUMNS})
-        return sanitized
+        return [{col: str(r.get(col, "") or "") for col in BLIND_COLUMNS} for r in raw_rows]
 
     @staticmethod
     def _write_rows_atomic(path: Path, rows: List[Dict[str, str]]) -> None:
@@ -163,32 +227,11 @@ class BlindSheetService:
                 os.unlink(tmp_name)
             raise
 
-    def list_sheets(self) -> List[Dict[str, Any]]:
-        """Liệt kê tất cả phiếu `annotator_*.csv` kèm tiến độ hoàn thành."""
-        if not self.sheets_dir.exists():
-            return []
-        result: List[Dict[str, Any]] = []
+    def get_session_by_code(self, code: str) -> Dict[str, Any]:
+        """Mở đúng bộ 30 câu của 1 mã truy cập, ẩn hoàn toàn thông tin kỹ thuật nội bộ."""
+        info = self._resolve_code(code)
         with self._lock:
-            for p in sorted(self.sheets_dir.glob("annotator_*.csv")):
-                if not ALLOWED_SHEET_RE.match(p.name):
-                    continue
-                rows = self._read_rows(p)
-                done = sum(1 for r in rows if _is_row_completed(r))
-                result.append(
-                    {
-                        "name": p.name,
-                        "label": p.stem.replace("annotator_", "Người chấm "),
-                        "total": len(rows),
-                        "completed": done,
-                    }
-                )
-        return result
-
-    def get_sheet(self, filename: str) -> Dict[str, Any]:
-        """Trả toàn bộ dữ liệu chấm mù của 1 phiếu (đã tách ngữ cảnh thành thẻ)."""
-        with self._lock:
-            path = self._safe_sheet_path(filename)
-            rows = self._read_rows(path)
+            rows = self._read_rows(Path(info["path"]))
 
         items: List[Dict[str, Any]] = []
         for idx, r in enumerate(rows, 1):
@@ -198,9 +241,6 @@ class BlindSheetService:
                 {
                     "order": idx,
                     "sample_id": r["Sample_ID"],
-                    "qid": r["QID"],
-                    "dataset": r["Dataset"],
-                    "drift_status": r["Drift_Status"],
                     "query": r["Query"],
                     "contexts": parse_context_blocks(r["Retrieved_Contexts"]),
                     "generated_answer": r["Generated_Answer"],
@@ -215,18 +255,19 @@ class BlindSheetService:
 
         done = sum(1 for it in items if it["completed"])
         return {
-            "name": path.name,
-            "label": path.stem.replace("annotator_", "Người chấm "),
+            "code": info["code"],
+            "reviewer_label": info["reviewer_label"],
             "total": len(items),
             "completed": done,
             "items": items,
         }
 
-    def save_item_grade(self, filename: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Cập nhật điểm của 1 câu theo `sample_id` và ghi nguyên tử xuống CSV."""
+    def save_grade_by_code(self, code: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Lưu điểm cho 1 câu thuộc đúng mã truy cập đã xác thực."""
+        info = self._resolve_code(code)
         sample_id = str(payload.get("sample_id") or "").strip()
         if not sample_id:
-            raise ValueError("Thiếu trường sample_id.")
+            raise ValueError("Thiếu định danh câu hỏi.")
 
         faith = _normalize_score(payload.get("human_faithfulness"))
         rel = _normalize_score(payload.get("human_relevance"))
@@ -234,8 +275,8 @@ class BlindSheetService:
         tags = _normalize_tags(payload.get("human_error_tags"))
         note = str(payload.get("human_note") or "").strip()
 
+        path = Path(info["path"])
         with self._lock:
-            path = self._safe_sheet_path(filename)
             rows = self._read_rows(path)
             matched = False
             for r in rows:
@@ -248,7 +289,7 @@ class BlindSheetService:
                     matched = True
                     break
             if not matched:
-                raise KeyError(f"Không tìm thấy Sample_ID='{sample_id}' trong {filename}.")
+                raise KeyError("Không tìm thấy câu hỏi tương ứng trong phiếu của bạn.")
 
             self._write_rows_atomic(path, rows)
             completed = sum(1 for r in rows if _is_row_completed(r))
@@ -260,14 +301,3 @@ class BlindSheetService:
             "total": len(rows),
             "item_completed": bool(faith and rel and prec),
         }
-
-    def read_csv_bytes(self, filename: str) -> bytes:
-        with self._lock:
-            path = self._safe_sheet_path(filename)
-            return path.read_bytes()
-
-    def read_rubric(self) -> str:
-        rubric_path = self.sheets_dir / "RUBRIC_HUONG_DAN_CHAM.md"
-        if rubric_path.exists():
-            return rubric_path.read_text(encoding="utf-8")
-        return "Chưa tìm thấy tệp RUBRIC_HUONG_DAN_CHAM.md trong thư mục phiếu chấm."
